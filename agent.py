@@ -29,6 +29,8 @@ EOF = None
 
 
 class FrameType(enum.IntEnum):
+    SYN = 0x42
+    ACK = 0x43
     DATA = 0x01
     CLOSE = 0x02
     WINDOW_UPDATE = 0x03
@@ -67,7 +69,7 @@ class Session:
 class Connection:
     slot_id: int
     sock: socket.socket
-    write_lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
+    write_lock: gevent.lock.RLock
     sessions: dict[int, tuple[Session, gevent.Greenlet]] = dataclasses.field(
         default_factory=dict
     )
@@ -177,6 +179,21 @@ def session_read_some(sess: Session, max_bytes: int = 4096) -> bytes:
 # ── connection operations ──────────────────────────────────────────────────────
 
 
+@contextlib.contextmanager
+def connection_new(
+    slot_id: int, sock: socket.socket, lock: gevent.lock.RLock
+) -> t.Generator[Connection, None, None]:
+    conn = Connection(slot_id=slot_id, sock=sock, write_lock=lock)
+    try:
+        yield conn
+    finally:
+        pending = list(conn.sessions.values())
+        for sess, g in pending:
+            sess.queue.put(EOF)
+            g.kill(block=False)
+        gevent.joinall([g for _, g in pending], timeout=5)
+
+
 def connection_acquire_session(conn: Connection, sid: int) -> Session:
     """Return existing session for sid, or spawn a new one."""
     entry = conn.sessions.get(sid)
@@ -193,14 +210,6 @@ def connection_close_session(conn: Connection, sid: int) -> None:
     entry = conn.sessions.pop(sid, None)
     if entry is not None:
         entry[0].queue.put(EOF)
-
-
-def connection_teardown(conn: Connection) -> None:
-    pending = list(conn.sessions.values())
-    for sess, g in pending:
-        sess.queue.put(EOF)
-        g.kill(block=False)
-    gevent.joinall([g for _, g in pending], timeout=5)
 
 
 # ── SOCKS5 parsing ─────────────────────────────────────────────────────────────
@@ -323,14 +332,16 @@ def session_handler(sess: Session) -> None:
 
 def run_one_connection(slot_id: int) -> None:
     with socket.create_connection((RELAY_HOST, RELAY_PORT)) as sock:
+        lock = gevent.lock.RLock()
         set_keepalive(sock)
-        sock.sendall(HANDSHAKE.pack(0x42, TOKEN.encode("ascii")))
-        if recv_exact(sock, 5) != b"ready":
+
+        write_frame(sock, lock, 0, FrameType.SYN, TOKEN.encode("ascii"))
+        _, ftype, _ = read_frame(sock)
+        if ftype != FrameType.ACK:
             raise RuntimeError("bad handshake")
         LOG.info("slot=%d connected", slot_id)
 
-        conn = Connection(slot_id=slot_id, sock=sock)
-        try:
+        with connection_new(slot_id, sock, lock) as conn:
             while True:
                 sid, ftype, payload = read_frame(sock)
                 if ftype == FrameType.DATA:
@@ -344,14 +355,12 @@ def run_one_connection(slot_id: int) -> None:
                         if entry is not None:
                             (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
                             session_add_credit(entry[0], increment)
-        finally:
-            connection_teardown(conn)
-            LOG.info("slot=%d closed", slot_id)
+
+        LOG.info("slot=%d closed", slot_id)
 
 
 def slot_supervisor(slot_id: int, stop: gevent.event.Event) -> None:
     backoff = 1.0
-    gevent.sleep(random.uniform(0, 0.5) * slot_id)
 
     while not stop.is_set():
         try:

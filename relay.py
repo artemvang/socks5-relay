@@ -8,7 +8,7 @@ import enum
 import logging
 import socket
 import struct
-import dataclasses
+import dataclasses as dt
 
 import gevent
 import gevent.event
@@ -18,7 +18,6 @@ import gevent.server
 
 TOKEN_LEN = 4
 USERNAME = "admin"
-CONNECT_TIMEOUT = 10.0
 AGENT_HANDSHAKE_TIMEOUT = 30.0
 MAX_FRAME_PAYLOAD = 1024 * 64
 WINDOW_INITIAL = 256 * 1024
@@ -26,6 +25,8 @@ EOF = None
 
 
 class FrameType(enum.IntEnum):
+    SYN = 0x42
+    ACK = 0x43
     DATA = 0x01
     CLOSE = 0x02
     WINDOW_UPDATE = 0x03
@@ -41,39 +42,34 @@ LOG = logging.getLogger("relay")
 # Pure data containers — no business logic. All behaviour lives in functions below.
 
 
-@dataclasses.dataclass(slots=True)
+@dt.dataclass(slots=True)
 class Session:
     sid: int
-    inbox: gevent.queue.Queue = dataclasses.field(default_factory=gevent.queue.Queue)
+    inbox: gevent.queue.Queue = dt.field(default_factory=gevent.queue.Queue)
     send_credit: int = WINDOW_INITIAL
-    send_event: gevent.event.Event = dataclasses.field(
-        default_factory=gevent.event.Event
-    )
+    send_event: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
     recv_consumed: int = 0
 
     def __post_init__(self) -> None:
         self.send_event.set()
 
 
-@dataclasses.dataclass(slots=True)
+@dt.dataclass(slots=True)
 class Agent:
     sock: socket.socket
     token: str
-    write_lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
-    sessions: dict[int, Session] = dataclasses.field(default_factory=dict)
+    write_lock: gevent.lock.RLock
+    sessions: dict[int, Session] = dt.field(default_factory=dict)
     alive: bool = True
-    dead: gevent.event.Event = dataclasses.field(default_factory=gevent.event.Event)
+    dead: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
     next_sid: int = 0
 
 
-@dataclasses.dataclass(slots=True)
+@dt.dataclass(slots=True)
 class Registry:
-    lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
-    agents: dict[str, list[Agent]] = dataclasses.field(default_factory=dict)
-    waiters: dict[str, list[gevent.event.Event]] = dataclasses.field(
-        default_factory=dict
-    )
-    rr_cursor: dict[str, int] = dataclasses.field(default_factory=dict)
+    lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
+    agents: dict[str, list[Agent]] = dt.field(default_factory=dict)
+    rr_cursor: dict[str, int] = dt.field(default_factory=dict)
 
 
 # ── framing ────────────────────────────────────────────────────────────────────
@@ -124,8 +120,6 @@ def set_keepalive(sock: socket.socket) -> None:
 def session_take_credit(sess: Session, n: int) -> None:
     while sess.send_credit < n:
         sess.send_event.clear()
-        if sess.send_credit >= n:
-            break
         sess.send_event.wait()
     sess.send_credit -= n
 
@@ -144,16 +138,11 @@ def session_record_recv(sess: Session, n: int) -> int:
     return 0
 
 
-def session_wake(sess: Session) -> None:
-    sess.send_event.set()
-    sess.inbox.put(EOF)
-
-
 # ── agent operations ───────────────────────────────────────────────────────────
 
 
 @contextlib.contextmanager
-def agent_session(agent: Agent) -> t.Generator[Session, None, None]:
+def agent_new_session(agent: Agent) -> t.Generator[Session, None, None]:
     sid = agent.next_sid
     agent.next_sid = (sid + 1) & 0xFFFFFFFF
     sess = Session(sid=sid)
@@ -162,39 +151,35 @@ def agent_session(agent: Agent) -> t.Generator[Session, None, None]:
         yield sess
     finally:
         agent.sessions.pop(sid, None)
-        session_wake(sess)
-
-
-def agent_close(agent: Agent) -> None:
-    agent.alive = False
-    for sess in agent.sessions.values():
-        session_wake(sess)
-    agent.sessions.clear()
-    agent.dead.set()
 
 
 # ── registry operations ────────────────────────────────────────────────────────
 
 
 @contextlib.contextmanager
-def registry_register(reg: Registry, agent: Agent) -> t.Generator[Agent, None, None]:
+def registry_new_agent(
+    reg: Registry, sock: socket.socket, token: str, lock: gevent.lock.RLock
+) -> t.Generator[Agent, None, None]:
+    agent = Agent(sock=sock, token=token, write_lock=lock)
     with reg.lock:
-        reg.agents.setdefault(agent.token, []).append(agent)
-        for ev in reg.waiters.get(agent.token, []):
-            ev.set()
+        reg.agents.setdefault(token, []).append(agent)
     try:
         yield agent
     finally:
         with reg.lock:
-            lst = reg.agents.get(agent.token, [])
+            lst = reg.agents.get(token, [])
             if agent in lst:
                 lst.remove(agent)
             if not lst:
-                reg.agents.pop(agent.token, None)
-                reg.rr_cursor.pop(agent.token, None)
+                reg.agents.pop(token, None)
+                reg.rr_cursor.pop(token, None)
+
+        agent.alive = False
+        agent.sessions.clear()
+        agent.dead.set()
 
 
-def _registry_pick(reg: Registry, token: str) -> Agent | None:
+def _registry_pick_agent(reg: Registry, token: str) -> Agent | None:
     """Round-robin pick of a live agent. Caller holds reg.lock."""
     agents = reg.agents.get(token, [])
     live = [a for a in agents if a.alive]
@@ -206,26 +191,11 @@ def _registry_pick(reg: Registry, token: str) -> Agent | None:
     return picked
 
 
-def registry_acquire(reg: Registry, token: str, timeout: float) -> Agent | None:
+def registry_acquire_agent(reg: Registry, token: str) -> Agent | None:
     with reg.lock:
-        picked = _registry_pick(reg, token)
+        picked = _registry_pick_agent(reg, token)
         if picked is not None:
             return picked
-        ev = gevent.event.Event()
-        reg.waiters.setdefault(token, []).append(ev)
-
-    try:
-        if not ev.wait(timeout=timeout):
-            return None
-        with reg.lock:
-            return _registry_pick(reg, token)
-    finally:
-        with reg.lock:
-            lst = reg.waiters.get(token, [])
-            if ev in lst:
-                lst.remove(ev)
-            if not lst:
-                reg.waiters.pop(token, None)
 
 
 # ── agent connection handler ───────────────────────────────────────────────────
@@ -254,31 +224,20 @@ def agent_reader_loop(agent: Agent) -> None:
 def make_agent_handler(reg: Registry):
     def handle(sock: socket.socket, _addr: tuple[str, int]) -> None:
         sock.settimeout(AGENT_HANDSHAKE_TIMEOUT)
+        lock = gevent.lock.RLock()
         try:
-            header = recv_exact(sock, 1 + TOKEN_LEN)
-        except (ConnectionError, socket.timeout):
-            return
-        if header[0] != 0x42:
-            return
-        try:
-            token = header[1 : 1 + TOKEN_LEN].decode("ascii")
-        except UnicodeDecodeError:
-            return
-        try:
-            sock.sendall(b"ready")
-        except OSError:
+            _, ftype, payload = read_frame(sock)
+            if ftype != FrameType.SYN:
+                return
+            token = payload[:TOKEN_LEN].decode("ascii")
+            write_frame(sock, lock, 0, FrameType.ACK)
+        except (OSError, UnicodeDecodeError):
             return
         sock.settimeout(None)
         set_keepalive(sock)
 
-        agent = Agent(sock=sock, token=token)
-        with registry_register(reg, agent):
-            try:
-                LOG.info("agent registered token=%r", token)
-                agent_reader_loop(agent)
-            finally:
-                agent_close(agent)
-                LOG.info("agent deregistered token=%r", token)
+        with registry_new_agent(reg, sock, token, lock) as agent:
+            agent_reader_loop(agent)
 
     return handle
 
@@ -304,7 +263,7 @@ def socks_auth(sock: socket.socket) -> str | None:
         uname = recv_exact(sock, ulen).decode("utf-8", errors="replace")
         plen = recv_exact(sock, 1)[0]
         token = recv_exact(sock, plen).decode("utf-8", errors="replace")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
     ok = uname == USERNAME
@@ -320,12 +279,12 @@ def make_socks_handler(reg: Registry):
 
         set_keepalive(client_sock)
 
-        agent = registry_acquire(reg, token, CONNECT_TIMEOUT)
+        agent = registry_acquire_agent(reg, token)
         if agent is None:
             LOG.info("no agent for token=%r", token)
             return
 
-        with agent_session(agent) as sess:
+        with agent_new_session(agent) as sess:
             LOG.info("opened sid=%d token=%r", sess.sid, token)
 
             def client_to_agent() -> None:
@@ -335,8 +294,6 @@ def make_socks_handler(reg: Registry):
                         if not data:
                             return
                         session_take_credit(sess, len(data))
-                        if not agent.alive:
-                            return
                         write_frame(
                             agent.sock, agent.write_lock, sess.sid, FrameType.DATA, data
                         )
@@ -345,7 +302,7 @@ def make_socks_handler(reg: Registry):
 
             def agent_to_client() -> None:
                 try:
-                    while True:
+                    while agent.alive:
                         data = sess.inbox.get()
                         if data is None:
                             return

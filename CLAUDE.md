@@ -29,7 +29,7 @@ Two layers on the agent↔relay TCP connection:
    ```
    sid (uint32 BE) | type (uint8) | length (uint32 BE) | payload (length bytes)
    ```
-   Types: `0x01 DATA`, `0x02 CLOSE`. `MAX_FRAME_PAYLOAD = 1 MiB`.
+   Types: `0x01 DATA`, `0x02 CLOSE`. `MAX_FRAME_PAYLOAD = 0.25 MiB`.
 
 A session is identified by `(agent_connection, sid)`. Sids are allocated by
 the relay, monotonically per connection, wrapping at 32 bits. CLOSE for an
@@ -152,12 +152,6 @@ All knobs are module-level constants; no config file or env vars yet.
 
 ## Known limitations
 
-**No flow control between sessions sharing a connection.** A session whose
-inbox fills up blocks the demuxer for the *whole connection*. With pool size
-N=4, this affects 1/N of in-flight sessions. Per-session windowing (HTTP/2
-or yamux style: WINDOW_UPDATE frames, per-session credit) is the proper fix.
-~100 lines on top of what's here, not done yet.
-
 **Auth is plaintext.** Token goes over the wire in cleartext on both the
 agent handshake and the SOCKS5 password subnegotiation. For internet
 deployment, wrap both listeners in TLS via `ssl.wrap_socket` /
@@ -180,6 +174,7 @@ production, add `prometheus_client` and switch to `structlog` or
 
 ## Code conventions
 
+- Code follows principes of Data Oriented Programming.
 - Type annotations everywhere, PEP 604 syntax (`X | Y`, not `Optional[X]`).
 - `gevent.lock.RLock`, never `threading.Lock` — even though `monkey.patch_all`
   patches `threading.Lock` to be gevent-aware, using `gevent.lock` directly
@@ -209,16 +204,12 @@ dependency isn't releasing the GIL / not gevent-aware. Set
 `gevent.config.monitor_thread = True` at startup; it'll log greenlets that
 block the hub for too long and tell you which call is the culprit.
 
-If `mypy --strict` or `ruff check` start producing many errors after a
+If `uvx ty check` or `uvx ruff check` start producing many errors after a
 change, fix them — both are clean on the current codebase and we want to
 keep it that way.
 
 ## When extending
 
-- New frame types: add to the `FRAME_*` constants in both files. Both ends
-  must understand the type or treat unknown types as protocol error
-  (currently we don't — adding unknown-type handling is a good first step
-  before adding new types).
 - New connector: it's gevent, so blocking C extensions are the enemy.
   Vet any new dependency with `gevent.config.monitor_thread = True` under
   load before merging.

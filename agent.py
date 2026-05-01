@@ -51,7 +51,7 @@ LOG = logging.getLogger("agent")
 class Session:
     sid: int
     relay_sock: socket.socket
-    write_lock: gevent.lock.RLock
+    write_lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
     queue: gevent.queue.Queue = dataclasses.field(default_factory=gevent.queue.Queue)
     buf: bytearray = dataclasses.field(default_factory=bytearray)
     eof: bool = False
@@ -65,11 +65,11 @@ class Session:
         self.send_credit_event.set()
 
 
-@dataclasses.dataclass(slots=True)
+@dataclasses.dataclass
 class Connection:
     slot_id: int
     sock: socket.socket
-    write_lock: gevent.lock.RLock
+    write_lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
     sessions: dict[int, tuple[Session, gevent.Greenlet]] = dataclasses.field(
         default_factory=dict
     )
@@ -181,9 +181,9 @@ def session_read_some(sess: Session, max_bytes: int = 4096) -> bytes:
 
 @contextlib.contextmanager
 def connection_new(
-    slot_id: int, sock: socket.socket, lock: gevent.lock.RLock
+    slot_id: int, sock: socket.socket
 ) -> t.Generator[Connection, None, None]:
-    conn = Connection(slot_id=slot_id, sock=sock, write_lock=lock)
+    conn = Connection(slot_id=slot_id, sock=sock)
     try:
         yield conn
     finally:
@@ -199,7 +199,7 @@ def connection_acquire_session(conn: Connection, sid: int) -> Session:
     entry = conn.sessions.get(sid)
     if entry is not None:
         return entry[0]
-    sess = Session(sid=sid, relay_sock=conn.sock, write_lock=conn.write_lock)
+    sess = Session(sid=sid, relay_sock=conn.sock)
     g = gevent.spawn(session_handler, sess)
     g.link(lambda _gl, s=sid: conn.sessions.pop(s, None))
     conn.sessions[sid] = (sess, g)
@@ -240,38 +240,38 @@ def parse_connect(sess: Session) -> tuple[tuple[str, int] | None, int]:
 def session_handler(sess: Session) -> None:
     remote = None
     try:
-        try:
-            target, status = parse_connect(sess)
-        except ConnectionError:
-            return
-        if target is None:
-            write_frame(
-                sess.relay_sock,
-                sess.write_lock,
-                sess.sid,
-                FrameType.DATA,
-                socks_reply(status),
-            )
-            return
+        target, status = parse_connect(sess)
+    except ConnectionError:
+        return
+    if target is None:
+        write_frame(
+            sess.relay_sock,
+            sess.write_lock,
+            sess.sid,
+            FrameType.DATA,
+            socks_reply(status),
+        )
+        return
 
-        addr, port = target
-        LOG.info("sid=%d CONNECT %s:%d", sess.sid, addr, port)
+    addr, port = target
+    LOG.info("sid=%d CONNECT %s:%d", sess.sid, addr, port)
 
-        try:
-            remote = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
-            remote.settimeout(None)
-            set_keepalive(remote)
-        except (OSError, socket.timeout) as e:
-            LOG.info("sid=%d connect failed: %s", sess.sid, e)
-            write_frame(
-                sess.relay_sock,
-                sess.write_lock,
-                sess.sid,
-                FrameType.DATA,
-                socks_reply(0x05),
-            )
-            return
+    try:
+        remote = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
+        remote.settimeout(None)
+        set_keepalive(remote)
+    except (OSError, socket.timeout) as e:
+        LOG.info("sid=%d connect failed: %s", sess.sid, e)
+        write_frame(
+            sess.relay_sock,
+            sess.write_lock,
+            sess.sid,
+            FrameType.DATA,
+            socks_reply(0x05),
+        )
+        return
 
+    try:
         write_frame(
             sess.relay_sock,
             sess.write_lock,
@@ -318,43 +318,37 @@ def session_handler(sess: Session) -> None:
             gevent.wait([g1, g2], count=1)
         finally:
             gevent.killall([g1, g2], block=True)
-    except Exception as e:
-        LOG.info("sid=%d error: %s", sess.sid, e)
+            write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.CLOSE)
     finally:
-        if remote is not None:
-            with contextlib.suppress(OSError):
-                remote.close()
-                write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.CLOSE)
+        remote.close()
 
 
 # ── connection lifecycle ───────────────────────────────────────────────────────
 
 
 def run_one_connection(slot_id: int) -> None:
-    with socket.create_connection((RELAY_HOST, RELAY_PORT)) as sock:
-        lock = gevent.lock.RLock()
+    with socket.create_connection((RELAY_HOST, RELAY_PORT)) as sock, connection_new(slot_id, sock) as conn:
         set_keepalive(sock)
 
-        write_frame(sock, lock, 0, FrameType.SYN, TOKEN.encode("ascii"))
+        write_frame(conn.sock, conn.write_lock, 0, FrameType.SYN, TOKEN.encode("ascii"))
         _, ftype, _ = read_frame(sock)
         if ftype != FrameType.ACK:
             raise RuntimeError("bad handshake")
         LOG.info("slot=%d connected", slot_id)
 
-        with connection_new(slot_id, sock, lock) as conn:
-            while True:
-                sid, ftype, payload = read_frame(sock)
-                if ftype == FrameType.DATA:
-                    sess = connection_acquire_session(conn, sid)
-                    sess.queue.put(payload)
-                elif ftype == FrameType.CLOSE:
-                    connection_close_session(conn, sid)
-                elif ftype == FrameType.WINDOW_UPDATE:
-                    if len(payload) == WINDOW_UPDATE_STRUCT.size:
-                        entry = conn.sessions.get(sid)
-                        if entry is not None:
-                            (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
-                            session_add_credit(entry[0], increment)
+        while True:
+            sid, ftype, payload = read_frame(sock)
+            if ftype == FrameType.DATA:
+                sess = connection_acquire_session(conn, sid)
+                sess.queue.put(payload)
+            elif ftype == FrameType.CLOSE:
+                connection_close_session(conn, sid)
+            elif ftype == FrameType.WINDOW_UPDATE:
+                if len(payload) == WINDOW_UPDATE_STRUCT.size:
+                    entry = conn.sessions.get(sid)
+                    if entry is not None:
+                        (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
+                        session_add_credit(entry[0], increment)
 
         LOG.info("slot=%d closed", slot_id)
 
@@ -396,7 +390,7 @@ def main() -> None:
     except KeyboardInterrupt:
         LOG.info("shutting down")
         stop.set()
-        gevent.joinall(supervisors, timeout=10)
+        gevent.joinall(supervisors, timeout=1)
 
 
 if __name__ == "__main__":

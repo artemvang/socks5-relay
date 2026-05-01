@@ -65,7 +65,7 @@ class Agent:
     next_sid: int = 0
 
 
-@dt.dataclass(slots=True)
+@dt.dataclass
 class Registry:
     lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
     agents: dict[str, list[Agent]] = dt.field(default_factory=dict)

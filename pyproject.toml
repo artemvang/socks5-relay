@@ -1,0 +1,9 @@
+[project]
+name = "socks-relay"
+version = "0.1.0"
+description = "Socks relay proxy"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "gevent>=26.4.0",
+]

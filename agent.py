@@ -1,40 +1,69 @@
-import asyncio
-import logging
-import socket as _socket
-import struct
-from contextlib import suppress
+from gevent import monkey
+monkey.patch_all()
 
+import enum
+import logging
+import random
+import socket
+import struct
+
+import gevent
+import gevent.event
+import gevent.lock
+import gevent.queue
+
+TOKEN_LEN = 4
 TOKEN = "1234"
 RELAY_HOST = "kecyk.io"
 RELAY_PORT = 5556
 CONNECT_TIMEOUT = 30.0
-MAX_FRAME_PAYLOAD = 1 << 20
+MAX_FRAME_PAYLOAD = 1 << 18
+POOL_SIZE = 4
+MAX_BACKOFF = 30.0
 
-FRAME_DATA, FRAME_CLOSE = 0x01, 0x02
+class FrameType(enum.IntEnum):
+    DATA = 0x01
+    CLOSE = 0x02
+    WINDOW_UPDATE = 0x03
+
+WINDOW_INITIAL = 256 * 1024
+WINDOW_UPDATE_STRUCT = struct.Struct("!I")
+
 FRAME_HEADER = struct.Struct("!IBI")
+HANDSHAKE = struct.Struct(f"!B{TOKEN_LEN}s")
 
 log = logging.getLogger("agent")
 
 
-async def read_frame(reader):
-    header = await reader.readexactly(FRAME_HEADER.size)
-    sid, ftype, length = FRAME_HEADER.unpack(header)
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError(f"short read: wanted {n}, got {len(buf)}")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_frame(sock: socket.socket) -> tuple[int, int, bytes]:
+    sid, ftype, length = FRAME_HEADER.unpack(recv_exact(sock, FRAME_HEADER.size))
     if length > MAX_FRAME_PAYLOAD:
         raise ConnectionError(f"oversize frame: {length}")
-    payload = await reader.readexactly(length) if length else b""
-    return sid, ftype, payload
+    return sid, ftype, (recv_exact(sock, length) if length else b"")
 
 
-def write_frame(writer, sid, ftype, payload=b""):
-    writer.write(FRAME_HEADER.pack(sid, ftype, len(payload)) + payload)
+def write_frame(sock: socket.socket, lock: gevent.lock.RLock, sid: int, ftype: FrameType, payload: bytes=b"") -> None:
+    header = FRAME_HEADER.pack(sid, ftype, len(payload))
+    with lock:
+        sock.sendall(header + payload)
 
 
-def set_keepalive(sock):
-    sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+def set_keepalive(sock: socket.socket):
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     try:
-        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE, 60)
-        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPINTVL, 10)
-        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3)
+        # sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
     except (OSError, AttributeError):
         pass
 
@@ -44,173 +73,268 @@ def socks_reply(code: int) -> bytes:
 
 
 class Session:
-    __slots__ = ("sid", "relay_writer", "reader")
+    """Per-session inbound buffer plus parsing helpers.
 
-    def __init__(self, sid, relay_writer):
+    The demuxer feeds bytes via put_data() / put_eof(); session code reads them
+    via _read() / _read_exact(). EOF is a None sentinel in the queue.
+    """
+    def __init__(self, sid: int, relay_sock: socket.socket, write_lock: gevent.lock.RLock):
         self.sid = sid
-        self.relay_writer = relay_writer
-        self.reader = asyncio.StreamReader()
+        self.relay_sock = relay_sock
+        self.write_lock = write_lock
+        self._queue = gevent.queue.Queue(maxsize=64)
+        self._buf = bytearray()
+        self._eof = False
+        # agent→relay: bytes agent is allowed to send before receiving WINDOW_UPDATE
+        self._send_credit = WINDOW_INITIAL
+        self._send_credit_event = gevent.event.Event()
+        self._send_credit_event.set()
+        # relay→agent: bytes consumed from queue, used to decide when to send WINDOW_UPDATE
+        self._recv_consumed = 0
+
+    def put_data(self, data: bytes) -> None:
+        self._queue.put(data)
+
+    def put_eof(self) -> None:
+        self._queue.put(None)
+
+    def take_send_credit(self, n: int) -> None:
+        """Block until agent→relay credit covers n bytes, then consume it."""
+        while self._send_credit < n:
+            self._send_credit_event.clear()
+            if self._send_credit >= n:
+                break
+            self._send_credit_event.wait()
+        self._send_credit -= n
+
+    def add_send_credit(self, increment: int) -> None:
+        self._send_credit += increment
+        self._send_credit_event.set()
+
+    def record_recv(self, n: int) -> int:
+        """Track bytes consumed from queue (relay→agent). Returns increment to advertise, or 0."""
+        self._recv_consumed += n
+        if self._recv_consumed >= WINDOW_INITIAL // 2:
+            inc = self._recv_consumed
+            self._recv_consumed = 0
+            return inc
+        return 0
+
+    def _pull(self) -> bool:
+        if self._eof:
+            return False
+        chunk = self._queue.get()
+        if chunk is None:
+            self._eof = True
+            return False
+        self._buf.extend(chunk)
+        return True
+
+    def read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            if not self._pull():
+                raise ConnectionError(f"session EOF; wanted {n}, have {len(self._buf)}")
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read_some(self, max_bytes: int=4096) -> bytes:
+        if not self._buf:
+            if not self._pull():
+                return b""
+        n = min(max_bytes, len(self._buf))
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
 
 
-async def parse_connect(session):
-    """Parse a SOCKS5 CONNECT request from the session reader."""
-    head = await session.reader.readexactly(4)
+def parse_connect(session: Session) -> tuple[tuple[str, int] | None, int]:
+    head = session.read_exact(4)
     ver, cmd, _, atyp = head
     if ver != 0x05 or cmd != 0x01:
         return None, 0x07
 
     if atyp == 0x01:
-        addr = _socket.inet_ntop(_socket.AF_INET, await session.reader.readexactly(4))
+        addr = socket.inet_ntop(socket.AF_INET, session.read_exact(4))
     elif atyp == 0x03:
-        dlen = (await session.reader.readexactly(1))[0]
-        addr = (await session.reader.readexactly(dlen)).decode("utf-8")
+        dlen = session.read_exact(1)[0]
+        addr = session.read_exact(dlen).decode("utf-8")
     elif atyp == 0x04:
-        addr = _socket.inet_ntop(_socket.AF_INET6, await session.reader.readexactly(16))
+        addr = socket.inet_ntop(socket.AF_INET6, session.read_exact(16))
     else:
         return None, 0x08
 
-    port = struct.unpack("!H", await session.reader.readexactly(2))[0]
+    port = struct.unpack("!H", session.read_exact(2))[0]
     return (addr, port), 0x00
 
 
-async def session_handler(session):
-    remote_writer = None
+def session_handler(session: Session) -> None:
+    remote = None
     try:
         try:
-            target, status = await parse_connect(session)
-        except asyncio.IncompleteReadError:
+            target, status = parse_connect(session)
+        except ConnectionError:
             return
-        if status != 0x00:
-            write_frame(session.relay_writer, session.sid, FRAME_DATA, socks_reply(status))
-            await session.relay_writer.drain()
+        if target is None:
+            write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.DATA, socks_reply(status))
             return
-
+        
         addr, port = target
         log.info("sid=%d CONNECT %s:%d", session.sid, addr, port)
 
         try:
-            remote_reader, remote_writer = await asyncio.wait_for(
-                asyncio.open_connection(addr, port),
-                timeout=CONNECT_TIMEOUT,
-            )
-            sock = remote_writer.get_extra_info("socket")
-            if sock is not None:
-                set_keepalive(sock)
-        except (OSError, asyncio.TimeoutError) as e:
+            remote = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
+            remote.settimeout(None)
+            set_keepalive(remote)
+        except (OSError, socket.timeout) as e:
             log.info("sid=%d connect failed: %s", session.sid, e)
-            write_frame(session.relay_writer, session.sid, FRAME_DATA, socks_reply(0x05))
-            await session.relay_writer.drain()
+            write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.DATA, socks_reply(0x05))
             return
 
-        write_frame(session.relay_writer, session.sid, FRAME_DATA, socks_reply(0x00))
-        await session.relay_writer.drain()
+        write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.DATA, socks_reply(0x00))
 
-        async def session_to_remote():
+        done = gevent.event.Event()
+
+        def session_to_remote():
             try:
                 while True:
-                    data = await session.reader.read(4096)
+                    data = session.read_some(4096)
                     if not data:
                         return
-                    remote_writer.write(data)
-                    await remote_writer.drain()
+                    remote.sendall(data)
+                    inc = session.record_recv(len(data))
+                    if inc:
+                        write_frame(session.relay_sock, session.write_lock, session.sid,
+                                    FrameType.WINDOW_UPDATE, WINDOW_UPDATE_STRUCT.pack(inc))
             except (ConnectionError, OSError):
                 return
+            finally:
+                done.set()
 
-        async def remote_to_session():
+        def remote_to_session():
             try:
                 while True:
-                    data = await remote_reader.read(4096)
+                    data = remote.recv(4096)
                     if not data:
                         return
-                    write_frame(session.relay_writer, session.sid, FRAME_DATA, data)
-                    await session.relay_writer.drain()
+                    session.take_send_credit(len(data))
+                    write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.DATA, data)
             except (ConnectionError, OSError):
                 return
+            finally:
+                done.set()
 
-        s2r = asyncio.create_task(session_to_remote())
-        r2s = asyncio.create_task(remote_to_session())
-        _, pending = await asyncio.wait({s2r, r2s}, return_when=asyncio.FIRST_COMPLETED)
-        for t in pending:
-            t.cancel()
-        for t in pending:
-            with suppress(asyncio.CancelledError, Exception):
-                await t
-    except asyncio.CancelledError:
-        raise
+        g1 = gevent.spawn(session_to_remote)
+        g2 = gevent.spawn(remote_to_session)
+        try:
+            done.wait()
+        finally:
+            gevent.killall([g1, g2], block=True)
     except Exception as e:
         log.info("sid=%d error: %s", session.sid, e)
     finally:
-        if remote_writer is not None:
-            remote_writer.close()
-            with suppress(Exception):
-                await remote_writer.wait_closed()
-        with suppress(ConnectionError, OSError):
-            write_frame(session.relay_writer, session.sid, FRAME_CLOSE)
-            await session.relay_writer.drain()
+        if remote is not None:
+            try:
+                remote.close()
+            except OSError:
+                pass
+        try:
+            write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.CLOSE)
+        except (ConnectionError, OSError):
+            pass
 
 
-async def run_agent():
-    reader, writer = await asyncio.open_connection(RELAY_HOST, RELAY_PORT)
-    sock = writer.get_extra_info("socket")
-    if sock is not None:
-        set_keepalive(sock)
-
-    writer.write(struct.pack("!B4s", 0x42, TOKEN.encode("ascii")))
-    await writer.drain()
-    if (await reader.readexactly(5)) != b"ready":
+def run_one_connection(slot_id: int) -> None:
+    """One connection's lifecycle: connect, handshake, demux until death."""
+    relay = socket.create_connection((RELAY_HOST, RELAY_PORT))
+    set_keepalive(relay)
+    relay.sendall(HANDSHAKE.pack(0x42, TOKEN.encode("ascii")))
+    if recv_exact(relay, 5) != b"ready":
         raise RuntimeError("bad handshake")
-    log.info("connected, token=%r", TOKEN)
+    log.info("slot=%d connected", slot_id)
 
-    sessions: dict[int, tuple[Session, asyncio.Task]] = {}
-
-    def on_done(sid):
-        sessions.pop(sid, None)
+    write_lock = gevent.lock.RLock()
+    sessions: dict[int, tuple[Session, gevent.Greenlet]] = {}
 
     try:
         while True:
-            sid, ftype, payload = await read_frame(reader)
-            if ftype == FRAME_DATA:
+            sid, ftype, payload = read_frame(relay)
+            if ftype == FrameType.DATA:
                 entry = sessions.get(sid)
                 if entry is None:
-                    sess = Session(sid, writer)
-                    task = asyncio.create_task(session_handler(sess))
-                    task.add_done_callback(lambda _, s=sid: on_done(s))
-                    sessions[sid] = (sess, task)
+                    sess = Session(sid, relay, write_lock)
+                    g = gevent.spawn(session_handler, sess)
+                    g.link(lambda _gl, s=sid: sessions.pop(s, None))
+                    sessions[sid] = (sess, g)
                 else:
                     sess = entry[0]
-                sess.reader.feed_data(payload)
-            elif ftype == FRAME_CLOSE:
+                sess.put_data(payload)
+            elif ftype == FrameType.CLOSE:
                 entry = sessions.pop(sid, None)
                 if entry is not None:
-                    entry[0].reader.feed_eof()
+                    entry[0].put_eof()
+            elif ftype == FrameType.WINDOW_UPDATE:
+                if len(payload) == WINDOW_UPDATE_STRUCT.size:
+                    entry = sessions.get(sid)
+                    if entry is not None:
+                        (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
+                        entry[0].add_send_credit(increment)
     finally:
-        for sess, task in list(sessions.values()):
-            sess.reader.feed_eof()
-            task.cancel()
-        for _, task in list(sessions.values()):
-            with suppress(asyncio.CancelledError, Exception):
-                await task
-        writer.close()
-        with suppress(Exception):
-            await writer.wait_closed()
+        pending = list(sessions.values())
+        for sess, g in pending:
+            sess.put_eof()
+            g.kill(block=False)
+        gevent.joinall([g for _, g in pending], timeout=5)
+        try:
+            relay.close()
+        except OSError:
+            pass
+        log.info("slot=%d closed", slot_id)
 
 
-async def main():
+def slot_supervisor(slot_id: int, stop: gevent.event.Event) -> None:
+    """Keep one pool slot connected. Reconnect with backoff on failure."""
+    backoff = 1.0
+    # Stagger initial connects so all slots don't hit the relay at once
+    gevent.sleep(random.uniform(0, 0.5) * slot_id)
+
+    while not stop.is_set():
+        try:
+            run_one_connection(slot_id)
+            backoff = 1.0
+        except (ConnectionError, OSError, RuntimeError) as e:
+            sleep_s = backoff * random.uniform(0.5, 1.5)
+            log.info("slot=%d %s; reconnecting in %.1fs", slot_id, e, sleep_s)
+            if stop.wait(timeout=sleep_s):
+                return
+            backoff = min(backoff * 2, MAX_BACKOFF)
+        except Exception:
+            log.exception("slot=%d unexpected error", slot_id)
+            if stop.wait(timeout=5.0):
+                return
+
+
+def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(message)s",
     )
-    backoff = 1.0
-    while True:
-        try:
-            await run_agent()
-            backoff = 1.0
-        except (ConnectionError, OSError, RuntimeError, asyncio.IncompleteReadError) as e:
-            log.info("%s; reconnecting in %.1fs", e, backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 30.0)
+    assert len(TOKEN.encode("ascii")) == TOKEN_LEN, \
+        f"TOKEN must be exactly {TOKEN_LEN} bytes"
+
+    stop = gevent.event.Event()
+    supervisors = [
+        gevent.spawn(slot_supervisor, i, stop) for i in range(POOL_SIZE)
+    ]
+    log.info("pool size=%d token=%r", POOL_SIZE, TOKEN)
+
+    try:
+        gevent.joinall(supervisors)
+    except KeyboardInterrupt:
+        log.info("shutting down")
+        stop.set()
+        gevent.joinall(supervisors, timeout=10)
 
 
 if __name__ == "__main__":
-    with suppress(KeyboardInterrupt):
-        asyncio.run(main())
+    main()

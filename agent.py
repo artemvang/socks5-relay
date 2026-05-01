@@ -4,41 +4,37 @@ monkey.patch_all()
 
 import typing as t
 import contextlib
-import enum
 import logging
 import random
 import socket
 import struct
-import dataclasses
+import dataclasses as dt
 
 import gevent
 import gevent.event
 import gevent.lock
 import gevent.queue
 
-TOKEN_LEN = 4
+from protocol import (
+    EOF,
+    TOKEN_LEN,
+    WINDOW_UPDATE_STRUCT,
+    FrameType,
+    Window,
+    read_frame,
+    set_keepalive,
+    window_add,
+    window_record,
+    window_take,
+    write_frame,
+)
+
 TOKEN = "1234"
 RELAY_HOST = "localhost"
 RELAY_PORT = 5556
 CONNECT_TIMEOUT = 30.0
-MAX_FRAME_PAYLOAD = 1024 * 64
 POOL_SIZE = 8
 MAX_BACKOFF = 30.0
-WINDOW_INITIAL = 256 * 1024
-EOF = None
-
-
-class FrameType(enum.IntEnum):
-    SYN = 0x42
-    ACK = 0x43
-    DATA = 0x01
-    CLOSE = 0x02
-    WINDOW_UPDATE = 0x03
-
-
-WINDOW_UPDATE_STRUCT = struct.Struct("!I")
-FRAME_HEADER = struct.Struct("!IBI")
-HANDSHAKE = struct.Struct(f"!B{TOKEN_LEN}s")
 
 LOG = logging.getLogger("agent")
 
@@ -47,103 +43,26 @@ LOG = logging.getLogger("agent")
 # Pure data containers — no business logic. All behaviour lives in functions below.
 
 
-@dataclasses.dataclass(slots=True)
+@dt.dataclass(slots=True)
 class Session:
     sid: int
     relay_sock: socket.socket
-    write_lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
-    queue: gevent.queue.Queue = dataclasses.field(default_factory=gevent.queue.Queue)
-    buf: bytearray = dataclasses.field(default_factory=bytearray)
+    write_lock: gevent.lock.RLock  # shared with owning Connection
+    queue: gevent.queue.Queue = dt.field(default_factory=gevent.queue.Queue)
+    buf: bytearray = dt.field(default_factory=bytearray)
     eof: bool = False
-    send_credit: int = WINDOW_INITIAL
-    send_credit_event: gevent.event.Event = dataclasses.field(
-        default_factory=gevent.event.Event
-    )
-    recv_consumed: int = 0
-
-    def __post_init__(self) -> None:
-        self.send_credit_event.set()
+    window: Window = dt.field(default_factory=Window)
 
 
-@dataclasses.dataclass
+@dt.dataclass
 class Connection:
     slot_id: int
     sock: socket.socket
-    write_lock: gevent.lock.RLock = dataclasses.field(default_factory=gevent.lock.RLock)
-    sessions: dict[int, tuple[Session, gevent.Greenlet]] = dataclasses.field(
-        default_factory=dict
-    )
+    write_lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
+    sessions: dict[int, tuple[Session, gevent.Greenlet]] = dt.field(default_factory=dict)
 
 
-# ── framing ────────────────────────────────────────────────────────────────────
-
-
-def recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    received = 0
-    while received < n:
-        chunk = sock.recv(n - received)
-        if not chunk:
-            raise ConnectionError(f"short read: wanted {n}, got {received}")
-        chunks.append(chunk)
-        received += len(chunk)
-    return b"".join(chunks)
-
-
-def read_frame(sock: socket.socket) -> tuple[int, int, bytes]:
-    sid, ftype, length = FRAME_HEADER.unpack(recv_exact(sock, FRAME_HEADER.size))
-    if length > MAX_FRAME_PAYLOAD:
-        raise ConnectionError(f"oversize frame: {length}")
-    return sid, ftype, (recv_exact(sock, length) if length else b"")
-
-
-def write_frame(
-    sock: socket.socket,
-    lock: gevent.lock.RLock,
-    sid: int,
-    ftype: FrameType,
-    payload: bytes = b"",
-) -> None:
-    header = FRAME_HEADER.pack(sid, ftype, len(payload))
-    with lock:
-        sock.sendall(header + payload)
-
-
-def set_keepalive(sock: socket.socket) -> None:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    with contextlib.suppress(OSError, AttributeError):
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-
-
-def socks_reply(code: int) -> bytes:
-    return struct.pack("!BBBBIH", 0x05, code, 0x00, 0x01, 0, 0)
-
-
-# ── session operations ─────────────────────────────────────────────────────────
-
-
-def session_take_credit(sess: Session, n: int) -> None:
-    while sess.send_credit < n:
-        sess.send_credit_event.clear()
-        if sess.send_credit >= n:
-            break
-        sess.send_credit_event.wait()
-    sess.send_credit -= n
-
-
-def session_add_credit(sess: Session, increment: int) -> None:
-    sess.send_credit += increment
-    sess.send_credit_event.set()
-
-
-def session_record_recv(sess: Session, n: int) -> int:
-    sess.recv_consumed += n
-    if sess.recv_consumed >= WINDOW_INITIAL // 2:
-        inc = sess.recv_consumed
-        sess.recv_consumed = 0
-        return inc
-    return 0
+# ── session read buffer (SOCKS5 parse + bulk pump share the same queue) ────────
 
 
 def _session_pull(sess: Session) -> bool:
@@ -167,9 +86,8 @@ def session_read_exact(sess: Session, n: int) -> bytes:
 
 
 def session_read_some(sess: Session, max_bytes: int = 4096) -> bytes:
-    if not sess.buf:
-        if not _session_pull(sess):
-            return b""
+    if not sess.buf and not _session_pull(sess):
+        return b""
     n = min(max_bytes, len(sess.buf))
     out = bytes(sess.buf[:n])
     del sess.buf[:n]
@@ -199,7 +117,7 @@ def connection_acquire_session(conn: Connection, sid: int) -> Session:
     entry = conn.sessions.get(sid)
     if entry is not None:
         return entry[0]
-    sess = Session(sid=sid, relay_sock=conn.sock)
+    sess = Session(sid=sid, relay_sock=conn.sock, write_lock=conn.write_lock)
     g = gevent.spawn(session_handler, sess)
     g.link(lambda _gl, s=sid: conn.sessions.pop(s, None))
     conn.sessions[sid] = (sess, g)
@@ -213,6 +131,10 @@ def connection_close_session(conn: Connection, sid: int) -> None:
 
 
 # ── SOCKS5 parsing ─────────────────────────────────────────────────────────────
+
+
+def socks_reply(code: int) -> bytes:
+    return struct.pack("!BBBBIH", 0x05, code, 0x00, 0x01, 0, 0)
 
 
 def parse_connect(sess: Session) -> tuple[tuple[str, int] | None, int]:
@@ -238,19 +160,14 @@ def parse_connect(sess: Session) -> tuple[tuple[str, int] | None, int]:
 
 
 def session_handler(sess: Session) -> None:
-    remote = None
     try:
         target, status = parse_connect(sess)
     except ConnectionError:
         return
+
     if target is None:
-        write_frame(
-            sess.relay_sock,
-            sess.write_lock,
-            sess.sid,
-            FrameType.DATA,
-            socks_reply(status),
-        )
+        with contextlib.suppress(OSError):
+            write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(status))
         return
 
     addr, port = target
@@ -258,27 +175,17 @@ def session_handler(sess: Session) -> None:
 
     try:
         remote = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
-        remote.settimeout(None)
-        set_keepalive(remote)
     except (OSError, socket.timeout) as e:
         LOG.info("sid=%d connect failed: %s", sess.sid, e)
-        write_frame(
-            sess.relay_sock,
-            sess.write_lock,
-            sess.sid,
-            FrameType.DATA,
-            socks_reply(0x05),
-        )
+        with contextlib.suppress(OSError):
+            write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(0x05))
         return
 
+    remote.settimeout(None)
+    set_keepalive(remote)
+
     try:
-        write_frame(
-            sess.relay_sock,
-            sess.write_lock,
-            sess.sid,
-            FrameType.DATA,
-            socks_reply(0x00),
-        )
+        write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(0x00))
 
         def session_to_remote() -> None:
             try:
@@ -287,7 +194,7 @@ def session_handler(sess: Session) -> None:
                     if not data:
                         return
                     remote.sendall(data)
-                    inc = session_record_recv(sess, len(data))
+                    inc = window_record(sess.window, len(data))
                     if inc:
                         write_frame(
                             sess.relay_sock,
@@ -305,7 +212,7 @@ def session_handler(sess: Session) -> None:
                     data = remote.recv(4096)
                     if not data:
                         return
-                    session_take_credit(sess, len(data))
+                    window_take(sess.window, len(data))
                     write_frame(
                         sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, data
                     )
@@ -318,7 +225,8 @@ def session_handler(sess: Session) -> None:
             gevent.wait([g1, g2], count=1)
         finally:
             gevent.killall([g1, g2], block=True)
-            write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.CLOSE)
+            with contextlib.suppress(OSError):
+                write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.CLOSE)
     finally:
         remote.close()
 
@@ -344,13 +252,10 @@ def run_one_connection(slot_id: int) -> None:
             elif ftype == FrameType.CLOSE:
                 connection_close_session(conn, sid)
             elif ftype == FrameType.WINDOW_UPDATE:
-                if len(payload) == WINDOW_UPDATE_STRUCT.size:
-                    entry = conn.sessions.get(sid)
-                    if entry is not None:
-                        (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
-                        session_add_credit(entry[0], increment)
-
-        LOG.info("slot=%d closed", slot_id)
+                entry = conn.sessions.get(sid)
+                if entry is not None and len(payload) == WINDOW_UPDATE_STRUCT.size:
+                    (inc,) = WINDOW_UPDATE_STRUCT.unpack(payload)
+                    window_add(entry[0].window, inc)
 
 
 def slot_supervisor(slot_id: int, stop: gevent.event.Event) -> None:

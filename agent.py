@@ -6,6 +6,7 @@ import logging
 import random
 import socket
 import struct
+import contextlib
 
 import gevent
 import gevent.event
@@ -14,7 +15,7 @@ import gevent.queue
 
 TOKEN_LEN = 4
 TOKEN = "1234"
-RELAY_HOST = "kecyk.io"
+RELAY_HOST = "localhost"
 RELAY_PORT = 5556
 CONNECT_TIMEOUT = 30.0
 MAX_FRAME_PAYLOAD = 1 << 18
@@ -60,12 +61,10 @@ def write_frame(sock: socket.socket, lock: gevent.lock.RLock, sid: int, ftype: F
 
 def set_keepalive(sock: socket.socket):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    try:
+    with contextlib.suppress(OSError, AttributeError):
         # sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-    except (OSError, AttributeError):
-        pass
 
 
 def socks_reply(code: int) -> bytes:
@@ -82,7 +81,7 @@ class Session:
         self.sid = sid
         self.relay_sock = relay_sock
         self.write_lock = write_lock
-        self._queue = gevent.queue.Queue(maxsize=64)
+        self._queue: gevent.queue.Queue = gevent.queue.Queue()
         self._buf = bytearray()
         self._eof = False
         # agent→relay: bytes agent is allowed to send before receiving WINDOW_UPDATE
@@ -193,8 +192,6 @@ def session_handler(session: Session) -> None:
 
         write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.DATA, socks_reply(0x00))
 
-        done = gevent.event.Event()
-
         def session_to_remote():
             try:
                 while True:
@@ -208,8 +205,6 @@ def session_handler(session: Session) -> None:
                                     FrameType.WINDOW_UPDATE, WINDOW_UPDATE_STRUCT.pack(inc))
             except (ConnectionError, OSError):
                 return
-            finally:
-                done.set()
 
         def remote_to_session():
             try:
@@ -221,75 +216,65 @@ def session_handler(session: Session) -> None:
                     write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.DATA, data)
             except (ConnectionError, OSError):
                 return
-            finally:
-                done.set()
 
         g1 = gevent.spawn(session_to_remote)
         g2 = gevent.spawn(remote_to_session)
         try:
-            done.wait()
+            gevent.wait([g1, g2], count=1)
         finally:
             gevent.killall([g1, g2], block=True)
     except Exception as e:
         log.info("sid=%d error: %s", session.sid, e)
     finally:
         if remote is not None:
-            try:
+            with contextlib.suppress(OSError, ConnectionError):
                 remote.close()
-            except OSError:
-                pass
-        try:
-            write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.CLOSE)
-        except (ConnectionError, OSError):
-            pass
+                write_frame(session.relay_sock, session.write_lock, session.sid, FrameType.CLOSE)
 
 
 def run_one_connection(slot_id: int) -> None:
     """One connection's lifecycle: connect, handshake, demux until death."""
-    relay = socket.create_connection((RELAY_HOST, RELAY_PORT))
-    set_keepalive(relay)
-    relay.sendall(HANDSHAKE.pack(0x42, TOKEN.encode("ascii")))
-    if recv_exact(relay, 5) != b"ready":
-        raise RuntimeError("bad handshake")
-    log.info("slot=%d connected", slot_id)
+    with socket.create_connection((RELAY_HOST, RELAY_PORT)) as relay:
+        set_keepalive(relay)
+        relay.sendall(HANDSHAKE.pack(0x42, TOKEN.encode("ascii")))
+        if recv_exact(relay, 5) != b"ready":
+            raise RuntimeError("bad handshake")
+        log.info("slot=%d connected", slot_id)
 
-    write_lock = gevent.lock.RLock()
-    sessions: dict[int, tuple[Session, gevent.Greenlet]] = {}
+        write_lock = gevent.lock.RLock()
+        # TODO: Make it as a class with method acquire, which creates new session or returns existing
+        sessions: dict[int, tuple[Session, gevent.Greenlet]] = {}
 
-    try:
-        while True:
-            sid, ftype, payload = read_frame(relay)
-            if ftype == FrameType.DATA:
-                entry = sessions.get(sid)
-                if entry is None:
-                    sess = Session(sid, relay, write_lock)
-                    g = gevent.spawn(session_handler, sess)
-                    g.link(lambda _gl, s=sid: sessions.pop(s, None))
-                    sessions[sid] = (sess, g)
-                else:
-                    sess = entry[0]
-                sess.put_data(payload)
-            elif ftype == FrameType.CLOSE:
-                entry = sessions.pop(sid, None)
-                if entry is not None:
-                    entry[0].put_eof()
-            elif ftype == FrameType.WINDOW_UPDATE:
-                if len(payload) == WINDOW_UPDATE_STRUCT.size:
-                    entry = sessions.get(sid)
-                    if entry is not None:
-                        (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
-                        entry[0].add_send_credit(increment)
-    finally:
-        pending = list(sessions.values())
-        for sess, g in pending:
-            sess.put_eof()
-            g.kill(block=False)
-        gevent.joinall([g for _, g in pending], timeout=5)
         try:
-            relay.close()
-        except OSError:
-            pass
-        log.info("slot=%d closed", slot_id)
+            while True:
+                sid, ftype, payload = read_frame(relay)
+                if ftype == FrameType.DATA:
+                    entry = sessions.get(sid)
+                    if entry is None:
+                        sess = Session(sid, relay, write_lock)
+                        g = gevent.spawn(session_handler, sess)
+                        g.link(lambda _gl, s=sid: sessions.pop(s, None))
+                        sessions[sid] = (sess, g)
+                    else:
+                        sess = entry[0]
+                    sess.put_data(payload)
+                elif ftype == FrameType.CLOSE:
+                    entry = sessions.pop(sid, None)
+                    if entry is not None:
+                        entry[0].put_eof()
+                elif ftype == FrameType.WINDOW_UPDATE:
+                    if len(payload) == WINDOW_UPDATE_STRUCT.size:
+                        entry = sessions.get(sid)
+                        if entry is not None:
+                            (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
+                            entry[0].add_send_credit(increment)
+        finally:
+            pending = list(sessions.values())
+            for sess, g in pending:
+                sess.put_eof()
+                g.kill(block=False)
+            gevent.joinall([g for _, g in pending], timeout=5)
+            log.info("slot=%d closed", slot_id)
 
 
 def slot_supervisor(slot_id: int, stop: gevent.event.Event) -> None:

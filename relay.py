@@ -1,12 +1,11 @@
 from gevent import monkey
 monkey.patch_all()
 
-import typing as t
 import enum
 import logging
-import random
 import socket
 import struct
+import contextlib
 
 import gevent
 import gevent.lock
@@ -67,87 +66,81 @@ def write_frame(sock: socket.socket, lock: gevent.lock.RLock, sid: int, ftype: F
 
 def set_keepalive(sock: socket.socket) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    try:
+    with contextlib.suppress(OSError, AttributeError):
         # sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-    except (OSError, AttributeError):
-        pass
 
 
 # ---------- agent registry ----------
+
+class Session:
+    """Per-session state on the relay side: inbound queue + flow-control credit."""
+    def __init__(self, sid: int) -> None:
+        self.sid = sid
+        self.inbox: gevent.queue.Queue = gevent.queue.Queue()
+        # relay→agent: bytes we may send before receiving WINDOW_UPDATE
+        self.send_credit = WINDOW_INITIAL
+        self.send_event = gevent.event.Event()
+        self.send_event.set()
+        # agent→relay: bytes consumed from inbox, used to decide when to send WINDOW_UPDATE
+        self.recv_consumed = 0
+
+    def take_send_credit(self, n: int) -> None:
+        while self.send_credit < n:
+            self.send_event.clear()
+            if self.send_credit >= n:
+                break
+            self.send_event.wait()
+        self.send_credit -= n
+
+    def add_send_credit(self, n: int) -> None:
+        self.send_credit += n
+        self.send_event.set()
+
+    def record_recv(self, n: int) -> int:
+        """Track bytes consumed from inbox. Returns increment to advertise, or 0."""
+        self.recv_consumed += n
+        if self.recv_consumed >= WINDOW_INITIAL // 2:
+            inc = self.recv_consumed
+            self.recv_consumed = 0
+            return inc
+        return 0
 
 class AgentContext:
     def __init__(self, sock: socket.socket, token: str):
         self.sock = sock
         self.token = token
         self.write_lock = gevent.lock.RLock()
-        self.inboxes: dict[int, gevent.queue.Queue] = {}
-        self.inboxes_lock = gevent.lock.RLock()
-        # relay→agent: bytes relay is allowed to send before receiving WINDOW_UPDATE
-        self._send_credits: dict[int, int] = {}
-        self._send_events: dict[int, gevent.event.Event] = {}
-        # agent→relay: bytes consumed from inbox, used to decide when to send WINDOW_UPDATE
-        self._recv_consumed: dict[int, int] = {}
-        self._next_sid = 0
-        self._sid_lock = gevent.lock.RLock()
+        self.sessions: dict[int, Session] = {}
         self.alive = True
         self.dead = gevent.event.Event()
-
-    def alloc_sid(self) -> int:
-        with self._sid_lock:
+        self._next_sid = 0
+        
+    @contextlib.contextmanager
+    def session(self):
+        try:
             sid = self._next_sid
             self._next_sid = (self._next_sid + 1) & 0xFFFFFFFF
-            return sid
-
-    def attach(self, sid: int, inbox: gevent.queue.Queue) -> None:
-        with self.inboxes_lock:
-            self.inboxes[sid] = inbox
-            self._send_credits[sid] = WINDOW_INITIAL
-            ev = gevent.event.Event()
-            ev.set()
-            self._send_events[sid] = ev
-            self._recv_consumed[sid] = 0
-
-    def detach(self, sid: int) -> gevent.queue.Queue | None:
-        with self.inboxes_lock:
-            self._send_credits.pop(sid, None)
-            ev = self._send_events.pop(sid, None)
-            if ev is not None:
-                ev.set()  # unblock any take_send_credit waiting on this sid
-            self._recv_consumed.pop(sid, None)
-            return self.inboxes.pop(sid, None)
-
-    def take_send_credit(self, sid: int, n: int) -> None:
-        """Block until relay→agent credit covers n bytes, then consume it."""
-        while True:
-            with self.inboxes_lock:
-                credit = self._send_credits.get(sid)
-                if credit is None or credit >= n:
-                    if credit is not None:
-                        self._send_credits[sid] -= n
-                    return
-                ev = self._send_events[sid]
-                ev.clear()
-            ev.wait()
-
-    def add_send_credit(self, sid: int, increment: int) -> None:
-        with self.inboxes_lock:
-            if sid in self._send_credits:
-                self._send_credits[sid] += increment
-                self._send_events[sid].set()
-
-    def record_recv(self, sid: int, n: int) -> int:
-        """Track bytes consumed from inbox (agent→relay). Returns increment to advertise, or 0."""
-        with self.inboxes_lock:
-            if sid not in self._recv_consumed:
-                return 0
-            self._recv_consumed[sid] += n
-            if self._recv_consumed[sid] >= WINDOW_INITIAL // 2:
-                inc = self._recv_consumed[sid]
-                self._recv_consumed[sid] = 0
-                return inc
-            return 0
+            sess = Session(sid)
+            self.sessions[sid] = sess
+            yield sess
+        finally:
+            self.sessions.pop(sid, None)
+            # Wake any greenlet blocked on send credit or inbox.
+            sess.send_event.set()
+            sess.inbox.put(None)
+    
+    def __enter__(self):
+        return self
+    
+    def __exit__(self, exc_type, exc, tb):
+        self.alive = False
+        for sess in self.sessions.values():
+            sess.send_event.set()
+            sess.inbox.put(None)
+        self.sessions.clear()
+        self.dead.set()
 
 
 class Registry:
@@ -171,6 +164,14 @@ class Registry:
             if not lst:
                 self._agents.pop(ctx.token, None)
                 self._rr_cursor.pop(ctx.token, None)
+                
+    @contextlib.contextmanager
+    def register(self, ctx):
+        self.add(ctx)
+        try:
+            yield ctx
+        finally:
+            self.remove(ctx)
 
     def acquire(self, token: str, timeout: float) -> AgentContext | None:
         with self._lock:
@@ -211,34 +212,25 @@ def agent_reader_loop(ctx: AgentContext) -> None:
     try:
         while True:
             sid, ftype, payload = read_frame(ctx.sock)
+            sess = ctx.sessions.get(sid)
             if ftype == FrameType.DATA:
-                with ctx.inboxes_lock:
-                    inbox = ctx.inboxes.get(sid)
-                if inbox is not None:
-                    inbox.put(payload)
+                if sess is not None:
+                    sess.inbox.put(payload)
             elif ftype == FrameType.CLOSE:
-                inbox = ctx.detach(sid)
-                if inbox is not None:
-                    inbox.put(None)
+                ctx.sessions.pop(sid, None)
+                if sess is not None:
+                    sess.inbox.put(None)
             elif ftype == FrameType.WINDOW_UPDATE:
-                if len(payload) == WINDOW_UPDATE_STRUCT.size:
-                    (increment,) = WINDOW_UPDATE_STRUCT.unpack(payload)
-                    ctx.add_send_credit(sid, increment)
+                if sess is not None and len(payload) == WINDOW_UPDATE_STRUCT.size:
+                    (inc,) = WINDOW_UPDATE_STRUCT.unpack(payload)
+                    sess.add_send_credit(inc)
     except (ConnectionError, OSError) as e:
         log.info("agent reader exit: %s", e)
-    finally:
-        ctx.alive = False
-        with ctx.inboxes_lock:
-            victims = list(ctx.inboxes.values())
-            ctx.inboxes.clear()
-        for inbox in victims:
-            inbox.put(None)
-        ctx.dead.set()
 
 
 def make_agent_handler(registry: Registry):
     def handle(sock: socket.socket, _addr: tuple[str, int]):
-        try:
+        with sock:
             sock.settimeout(AGENT_HANDSHAKE_TIMEOUT)
             try:
                 header = recv_exact(sock, 1 + TOKEN_LEN)
@@ -258,18 +250,12 @@ def make_agent_handler(registry: Registry):
             set_keepalive(sock)
 
             ctx = AgentContext(sock, token)
-            registry.add(ctx)
-            log.info("agent registered token=%r", token)
-            try:
-                agent_reader_loop(ctx)
-            finally:
-                registry.remove(ctx)
-                log.info("agent deregistered token=%r", token)
-        finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            with ctx, registry.register(ctx):
+                try:
+                    log.info("agent registered token=%r", token)
+                    agent_reader_loop(ctx)
+                finally:
+                    log.info("agent deregistered token=%r", token)
     return handle
 
 
@@ -306,7 +292,7 @@ def socks_auth(sock: socket.socket) -> str | None:
 
 def make_socks_handler(registry: Registry):
     def handle(client_sock: socket.socket, _addr: tuple[str, int]) -> None:
-        try:
+        with client_sock:
             token = socks_auth(client_sock)
             if token is None:
                 return
@@ -317,70 +303,47 @@ def make_socks_handler(registry: Registry):
             if ctx is None:
                 log.info("no agent for token=%r", token)
                 return
+            
+            with ctx.session() as sess:
+                log.info("opened sid=%d token=%r", sess.sid, token)
 
-            sid = ctx.alloc_sid()
-            inbox = gevent.queue.Queue(maxsize=64)
-            ctx.attach(sid, inbox)
-            log.info("opened sid=%d token=%r", sid, token)
-
-            done = gevent.event.Event()
-
-            def client_to_agent():
-                try:
-                    while ctx.alive:
-                        data = client_sock.recv(4096)
-                        if not data:
-                            return
-                        ctx.take_send_credit(sid, len(data))
-                        if not ctx.alive:
-                            return
-                        write_frame(ctx.sock, ctx.write_lock, sid, FrameType.DATA, data)
-                except (ConnectionError, OSError):
-                    return
-                finally:
-                    done.set()
-
-            def agent_to_client():
-                try:
-                    while True:
-                        data = inbox.get()
-                        if data is None:
-                            return
-                        client_sock.sendall(data)
-                        inc = ctx.record_recv(sid, len(data))
-                        if inc:
-                            write_frame(ctx.sock, ctx.write_lock, sid,
-                                        FrameType.WINDOW_UPDATE, WINDOW_UPDATE_STRUCT.pack(inc))
-                except (ConnectionError, OSError):
-                    return
-                finally:
-                    done.set()
-
-            g1 = gevent.spawn(client_to_agent)
-            g2 = gevent.spawn(agent_to_client)
-
-            # Wake up if the agent dies, even if neither greenlet has noticed
-            def watch_agent():
-                ctx.dead.wait()
-                done.set()
-            g3 = gevent.spawn(watch_agent)
-
-            try:
-                done.wait()
-            finally:
-                gevent.killall([g1, g2, g3], block=True)
-                ctx.detach(sid)
-                if ctx.alive:
+                def client_to_agent():
                     try:
-                        write_frame(ctx.sock, ctx.write_lock, sid, FrameType.CLOSE)
+                        while ctx.alive:
+                            data = client_sock.recv(4096)
+                            if not data:
+                                return
+                            sess.take_send_credit(len(data))
+                            if not ctx.alive:
+                                return
+                            write_frame(ctx.sock, ctx.write_lock, sess.sid, FrameType.DATA, data)
                     except (ConnectionError, OSError):
-                        pass
-                log.info("closed sid=%d", sid)
-        finally:
-            try:
-                client_sock.close()
-            except OSError:
-                pass
+                        return
+
+                def agent_to_client():
+                    try:
+                        while True:
+                            data = sess.inbox.get()
+                            if data is None:
+                                return
+                            client_sock.sendall(data)
+                            inc = sess.record_recv(len(data))
+                            if inc:
+                                write_frame(ctx.sock, ctx.write_lock, sess.sid,
+                                            FrameType.WINDOW_UPDATE, WINDOW_UPDATE_STRUCT.pack(inc))
+                    except (ConnectionError, OSError):
+                        return
+
+                g1 = gevent.spawn(client_to_agent)
+                g2 = gevent.spawn(agent_to_client)
+                try:
+                    gevent.wait([g1, g2, ctx.dead], count=1)
+                finally:
+                    gevent.killall([g1, g2], block=True)
+                    if ctx.alive:
+                        with contextlib.suppress(ConnectionError, OSError):
+                            write_frame(ctx.sock, ctx.write_lock, sess.sid, FrameType.CLOSE)
+                    log.info("closed sid=%d", sess.sid)
     return handle
 
 
@@ -396,15 +359,11 @@ def main():
     socks_server = gevent.server.StreamServer(("0.0.0.0", 5555), make_socks_handler(registry))
     agent_server = gevent.server.StreamServer(("0.0.0.0", 5556), make_agent_handler(registry))
     log.info("SOCKS on :5555, agent on :5556")
-
-    socks_server.start()
-    agent_server.start()
-    try:
+    
+    with socks_server, agent_server:
+        socks_server.start()
+        agent_server.start()
         gevent.wait()
-    except KeyboardInterrupt:
-        socks_server.stop()
-        agent_server.stop()
-
 
 if __name__ == "__main__":
     main()

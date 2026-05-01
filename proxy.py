@@ -1,272 +1,292 @@
-import socket
-import struct
-import select
-import threading
+import asyncio
+import logging
 import random
-import time
-from socketserver import ThreadingTCPServer, BaseRequestHandler
+import socket as _socket
+import struct
+from contextlib import suppress
 
 TOKEN_LEN = 4
 USERNAME = "admin"
 CONNECT_TIMEOUT = 10.0
-WAKEUP_INTERVAL = 30.0
+AGENT_HANDSHAKE_TIMEOUT = 30.0
 MAX_FRAME_PAYLOAD = 1 << 20
 
 FRAME_DATA, FRAME_CLOSE = 0x01, 0x02
 FRAME_HEADER = struct.Struct("!IBI")  # sid, type, length
 
-
-def recv_exact(sock, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise ConnectionError(f"short read: wanted {n}, got {len(buf)}")
-        buf.extend(chunk)
-    return bytes(buf)
+log = logging.getLogger("relay")
 
 
-def recv_frame(sock):
-    sid, ftype, length = FRAME_HEADER.unpack(recv_exact(sock, FRAME_HEADER.size))
+# ---------- framing ----------
+
+async def read_frame(reader: asyncio.StreamReader):
+    header = await reader.readexactly(FRAME_HEADER.size)
+    sid, ftype, length = FRAME_HEADER.unpack(header)
     if length > MAX_FRAME_PAYLOAD:
         raise ConnectionError(f"oversize frame: {length}")
-    return sid, ftype, recv_exact(sock, length) if length else (sid, ftype, b"")
+    payload = await reader.readexactly(length) if length else b""
+    return sid, ftype, payload
 
 
-def send_frame(sock, lock, sid, ftype, payload=b""):
-    header = FRAME_HEADER.pack(sid, ftype, len(payload))
-    with lock:
-        sock.sendall(header + payload)
+def write_frame(writer: asyncio.StreamWriter, sid: int, ftype: int, payload: bytes = b""):
+    """Write a full frame in one buffer call.
+
+    Because writer.write() does not yield, header+payload land in the transport
+    buffer atomically — no other coroutine can interleave bytes between them.
+    """
+    writer.write(FRAME_HEADER.pack(sid, ftype, len(payload)) + payload)
 
 
-def set_keepalive(sock):
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+def set_keepalive(sock: _socket.socket) -> None:
+    sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
     try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE, 60)
+        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPINTVL, 10)
+        sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3)
     except (OSError, AttributeError):
         pass
 
 
-class Session:
-    __slots__ = ("client_sock",)
-    def __init__(self, client_sock):
-        self.client_sock = client_sock
-
+# ---------- agent registry ----------
 
 class AgentContext:
-    def __init__(self, sock, token):
-        self.sock = sock
+    def __init__(self, reader, writer, token):
+        self.reader = reader
+        self.writer = writer
         self.token = token
-        self.write_lock = threading.Lock()
-        self.sessions: dict[int, Session] = {}
-        self.sessions_lock = threading.Lock()
+        # sid -> StreamReader fed by the agent reader loop
+        self.session_readers: dict[int, asyncio.StreamReader] = {}
         self._next_sid = 0
-        self._sid_lock = threading.Lock()
         self.alive = True
 
-    def alloc_sid(self):
-        with self._sid_lock:
-            sid = self._next_sid
-            self._next_sid = (self._next_sid + 1) & 0xFFFFFFFF
-            return sid
-
-    def add(self, sid, sess):
-        with self.sessions_lock:
-            self.sessions[sid] = sess
-
-    def pop(self, sid):
-        with self.sessions_lock:
-            return self.sessions.pop(sid, None)
-
-    def get(self, sid):
-        with self.sessions_lock:
-            return self.sessions.get(sid)
+    def alloc_sid(self) -> int:
+        sid = self._next_sid
+        self._next_sid = (self._next_sid + 1) & 0xFFFFFFFF
+        return sid
 
 
-_agents_cv = threading.Condition()
-_agents: dict[str, list[AgentContext]] = {}
+class Registry:
+    def __init__(self):
+        self._cv = asyncio.Condition()
+        self._agents: dict[str, list[AgentContext]] = {}
 
+    async def add(self, ctx: AgentContext):
+        async with self._cv:
+            self._agents.setdefault(ctx.token, []).append(ctx)
+            self._cv.notify_all()
 
-def register_agent(ctx):
-    with _agents_cv:
-        _agents.setdefault(ctx.token, []).append(ctx)
-        _agents_cv.notify_all()
+    async def remove(self, ctx: AgentContext):
+        async with self._cv:
+            lst = self._agents.get(ctx.token, [])
+            if ctx in lst:
+                lst.remove(ctx)
+            if not lst:
+                self._agents.pop(ctx.token, None)
 
-
-def unregister_agent(ctx):
-    with _agents_cv:
-        lst = _agents.get(ctx.token, [])
-        if ctx in lst:
-            lst.remove(ctx)
-        if not lst:
-            _agents.pop(ctx.token, None)
-
-
-def acquire_agent(token, timeout):
-    with _agents_cv:
-        deadline = time.monotonic() + timeout
-        while True:
-            live = [a for a in _agents.get(token, []) if a.alive]
-            if live:
-                return random.choice(live)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            _agents_cv.wait(remaining)
-
-
-class AgentHandler(BaseRequestHandler):
-    def handle(self):
-        self.request.settimeout(30)
-        try:
-            header = recv_exact(self.request, 1 + TOKEN_LEN)
-        except (ConnectionError, socket.timeout) as e:
-            print(f"agent: handshake failed: {e}")
-            return
-        if header[0] != 0x42:
-            return
-        try:
-            token = header[1:1 + TOKEN_LEN].decode("ascii")
-        except UnicodeDecodeError:
-            return
-        try:
-            self.request.sendall(b"ready")
-        except OSError:
-            return
-
-        self.request.settimeout(None)
-        set_keepalive(self.request)
-        ctx = AgentContext(self.request, token)
-        register_agent(ctx)
-        print(f"agent: registered token={token!r}")
-
-        try:
-            while True:
-                sid, ftype, payload = recv_frame(ctx.sock)
-                sess = ctx.get(sid)
-                if ftype == FRAME_DATA:
-                    if sess is None:
-                        continue
-                    try:
-                        sess.client_sock.sendall(payload)
-                    except OSError:
-                        ctx.pop(sid)
-                        try:
-                            send_frame(ctx.sock, ctx.write_lock, sid, FRAME_CLOSE)
-                        except OSError:
-                            pass
-                elif ftype == FRAME_CLOSE:
-                    ctx.pop(sid)
-                    if sess is not None:
-                        try:
-                            sess.client_sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-        except (ConnectionError, OSError) as e:
-            print(f"agent: reader exit: {e}")
-        finally:
-            ctx.alive = False
-            unregister_agent(ctx)
-            with ctx.sessions_lock:
-                victims = list(ctx.sessions.values())
-                ctx.sessions.clear()
-            for s in victims:
-                try:
-                    s.client_sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-            print(f"agent: deregistered token={token!r}")
-
-
-class Socks5ProxyHandler(BaseRequestHandler):
-    def _auth(self):
-        try:
-            ver, nmethods = recv_exact(self.request, 2)
-            if ver != 0x05:
-                return None
-            methods = recv_exact(self.request, nmethods)
-        except ConnectionError:
-            return None
-        if 0x02 not in methods:
-            self.request.sendall(struct.pack("!BB", 0x05, 0xFF))
-            return None
-        self.request.sendall(struct.pack("!BB", 0x05, 0x02))
-        try:
-            sub_ver, ulen = recv_exact(self.request, 2)
-            if sub_ver != 0x01:
-                return None
-            uname = recv_exact(self.request, ulen).decode("utf-8", errors="replace")
-            (plen,) = recv_exact(self.request, 1)
-            token = recv_exact(self.request, plen).decode("utf-8", errors="replace")
-        except ConnectionError:
-            return None
-        if uname != USERNAME:
-            self.request.sendall(struct.pack("!BB", 0x01, 0x01))
-            return None
-        self.request.sendall(struct.pack("!BB", 0x01, 0x00))
-        return token
-
-    def handle(self):
-        token = self._auth()
-        if token is None:
-            return
-
-        ctx = acquire_agent(token, CONNECT_TIMEOUT)
-        if ctx is None:
-            print(f"proxy: no agent for token={token!r}")
-            return
-
-        set_keepalive(self.request)
-        sid = ctx.alloc_sid()
-        ctx.add(sid, Session(self.request))
-        print(f"proxy: opened sid={sid} token={token!r}")
-
-        try:
-            while ctx.alive:
-                r, _, _ = select.select([self.request], [], [], WAKEUP_INTERVAL)
-                if not r:
-                    continue  # periodic wakeup to re-check ctx.alive
-                try:
-                    data = self.request.recv(4096)
-                except OSError:
-                    break
-                if not data:
-                    break
-                try:
-                    send_frame(ctx.sock, ctx.write_lock, sid, FRAME_DATA, data)
-                except OSError:
-                    break
-        finally:
-            ctx.pop(sid)
+    async def acquire(self, token: str, timeout: float):
+        async with self._cv:
             try:
-                send_frame(ctx.sock, ctx.write_lock, sid, FRAME_CLOSE)
-            except OSError:
-                pass
-            print(f"proxy: closed sid={sid}")
+                await asyncio.wait_for(
+                    self._cv.wait_for(
+                        lambda: any(a.alive for a in self._agents.get(token, []))
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                return None
+            live = [a for a in self._agents.get(token, []) if a.alive]
+            return random.choice(live) if live else None
 
 
-class ReusableServer(ThreadingTCPServer):
-    allow_reuse_address = True
-    daemon_threads = True
+# ---------- agent connection handler ----------
+
+async def agent_reader_loop(ctx: AgentContext):
+    try:
+        while True:
+            sid, ftype, payload = await read_frame(ctx.reader)
+            sr = ctx.session_readers.get(sid)
+            if ftype == FRAME_DATA:
+                if sr is not None:
+                    sr.feed_data(payload)
+            elif ftype == FRAME_CLOSE:
+                sr = ctx.session_readers.pop(sid, None)
+                if sr is not None:
+                    sr.feed_eof()
+    except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+        log.info("agent reader exit: %s", e)
+    finally:
+        ctx.alive = False
+        for sr in ctx.session_readers.values():
+            sr.feed_eof()
+        ctx.session_readers.clear()
 
 
-def serve(handler_cls, port):
-    print(f"serving {handler_cls.__name__} on :{port}")
-    with ReusableServer(("0.0.0.0", port), handler_cls) as srv:
-        srv.serve_forever()
+def make_agent_handler(registry: Registry):
+    async def handle(reader, writer):
+        try:
+            try:
+                header = await asyncio.wait_for(
+                    reader.readexactly(1 + TOKEN_LEN),
+                    timeout=AGENT_HANDSHAKE_TIMEOUT,
+                )
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                return
+
+            if header[0] != 0x42:
+                return
+            try:
+                token = header[1:1 + TOKEN_LEN].decode("ascii")
+            except UnicodeDecodeError:
+                return
+
+            writer.write(b"ready")
+            await writer.drain()
+
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                set_keepalive(sock)
+
+            ctx = AgentContext(reader, writer, token)
+            await registry.add(ctx)
+            log.info("agent registered token=%r", token)
+            try:
+                await agent_reader_loop(ctx)
+            finally:
+                await registry.remove(ctx)
+                log.info("agent deregistered token=%r", token)
+        finally:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+    return handle
+
+
+# ---------- SOCKS5 client handler ----------
+
+async def socks_auth(reader, writer):
+    try:
+        ver, nmethods = await reader.readexactly(2)
+        if ver != 0x05:
+            return None
+        methods = await reader.readexactly(nmethods)
+    except asyncio.IncompleteReadError:
+        return None
+
+    if 0x02 not in methods:
+        writer.write(struct.pack("!BB", 0x05, 0xFF))
+        await writer.drain()
+        return None
+    writer.write(struct.pack("!BB", 0x05, 0x02))
+    await writer.drain()
+
+    try:
+        sub_ver, ulen = await reader.readexactly(2)
+        if sub_ver != 0x01:
+            return None
+        uname = (await reader.readexactly(ulen)).decode("utf-8", errors="replace")
+        plen = (await reader.readexactly(1))[0]
+        token = (await reader.readexactly(plen)).decode("utf-8", errors="replace")
+    except asyncio.IncompleteReadError:
+        return None
+
+    ok = uname == USERNAME
+    writer.write(struct.pack("!BB", 0x01, 0x00 if ok else 0x01))
+    await writer.drain()
+    return token if ok else None
+
+
+def make_socks_handler(registry: Registry):
+    async def handle(client_reader, client_writer):
+        try:
+            token = await socks_auth(client_reader, client_writer)
+            if token is None:
+                return
+
+            sock = client_writer.get_extra_info("socket")
+            if sock is not None:
+                set_keepalive(sock)
+
+            ctx = await registry.acquire(token, CONNECT_TIMEOUT)
+            if ctx is None:
+                log.info("no agent for token=%r", token)
+                return
+
+            sid = ctx.alloc_sid()
+            session_reader = asyncio.StreamReader()
+            ctx.session_readers[sid] = session_reader
+            log.info("opened sid=%d token=%r", sid, token)
+
+            async def client_to_agent():
+                try:
+                    while ctx.alive:
+                        data = await client_reader.read(4096)
+                        if not data:
+                            return
+                        write_frame(ctx.writer, sid, FRAME_DATA, data)
+                        await ctx.writer.drain()
+                except (ConnectionError, OSError):
+                    return
+
+            async def agent_to_client():
+                try:
+                    while True:
+                        data = await session_reader.read(4096)
+                        if not data:
+                            return
+                        client_writer.write(data)
+                        await client_writer.drain()
+                except (ConnectionError, OSError):
+                    return
+
+            c2a = asyncio.create_task(client_to_agent())
+            a2c = asyncio.create_task(agent_to_client())
+            try:
+                _, pending = await asyncio.wait(
+                    {c2a, a2c}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for t in pending:
+                    t.cancel()
+                for t in pending:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await t
+            finally:
+                ctx.session_readers.pop(sid, None)
+                if ctx.alive:
+                    with suppress(ConnectionError, OSError):
+                        write_frame(ctx.writer, sid, FRAME_CLOSE)
+                        await ctx.writer.drain()
+                log.info("closed sid=%d", sid)
+        finally:
+            client_writer.close()
+            with suppress(Exception):
+                await client_writer.wait_closed()
+    return handle
+
+
+# ---------- main ----------
+
+async def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(message)s",
+    )
+    registry = Registry()
+
+    socks_server = await asyncio.start_server(
+        make_socks_handler(registry), "0.0.0.0", 5555,
+    )
+    agent_server = await asyncio.start_server(
+        make_agent_handler(registry), "0.0.0.0", 5556,
+    )
+    log.info("SOCKS on :5555, agent on :5556")
+
+    async with socks_server, agent_server:
+        await asyncio.gather(
+            socks_server.serve_forever(),
+            agent_server.serve_forever(),
+        )
 
 
 if __name__ == "__main__":
-    threads = [
-        threading.Thread(target=serve, args=(Socks5ProxyHandler, 5555), daemon=True),
-        threading.Thread(target=serve, args=(AgentHandler, 5556), daemon=True),
-    ]
-    for t in threads:
-        t.start()
-    try:
-        for t in threads:
-            t.join()
-    except KeyboardInterrupt:
-        print("shutting down")
+    with suppress(KeyboardInterrupt):
+        asyncio.run(main())

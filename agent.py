@@ -7,6 +7,7 @@ import contextlib
 import logging
 import random
 import socket
+import ssl
 import struct
 import dataclasses as dt
 
@@ -17,7 +18,6 @@ import gevent.queue
 
 from protocol import (
     EOF,
-    TOKEN_LEN,
     WINDOW_UPDATE_STRUCT,
     FrameType,
     Window,
@@ -29,12 +29,19 @@ from protocol import (
     write_frame,
 )
 
-TOKEN = "1234"
 RELAY_HOST = "localhost"
 RELAY_PORT = 5556
 CONNECT_TIMEOUT = 30.0
 POOL_SIZE = 8
 MAX_BACKOFF = 30.0
+
+# mTLS material. Agent presents agent-<tenant>.{crt,key}; verifies relay cert
+# against ca.crt. Tenant id = agent cert subject CN, so make sure both sides
+# agree.
+AGENT_CERT = "certs/agent-1234.crt"
+AGENT_KEY = "certs/agent-1234.key"
+RELAY_CA = "certs/ca.crt"
+RELAY_SNI = "relay"  # server name on relay's cert; checked against SAN
 
 LOG = logging.getLogger("agent")
 
@@ -60,6 +67,19 @@ class Connection:
     sock: socket.socket
     write_lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
     sessions: dict[int, tuple[Session, gevent.Greenlet]] = dt.field(default_factory=dict)
+
+
+# ── TLS ────────────────────────────────────────────────────────────────────────
+
+
+def make_client_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile=AGENT_CERT, keyfile=AGENT_KEY)
+    ctx.load_verify_locations(cafile=RELAY_CA)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    return ctx
 
 
 # ── session read buffer (SOCKS5 parse + bulk pump share the same queue) ────────
@@ -166,7 +186,7 @@ def session_handler(sess: Session) -> None:
         return
 
     if target is None:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ssl.SSLError):
             write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(status))
         return
 
@@ -177,7 +197,7 @@ def session_handler(sess: Session) -> None:
         remote = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
     except (OSError, socket.timeout) as e:
         LOG.info("sid=%d connect failed: %s", sess.sid, e)
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ssl.SSLError):
             write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(0x05))
         return
 
@@ -203,7 +223,7 @@ def session_handler(sess: Session) -> None:
                             FrameType.WINDOW_UPDATE,
                             WINDOW_UPDATE_STRUCT.pack(inc),
                         )
-            except OSError:
+            except (OSError, ssl.SSLError):
                 return
 
         def remote_to_session() -> None:
@@ -216,7 +236,7 @@ def session_handler(sess: Session) -> None:
                     write_frame(
                         sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, data
                     )
-            except OSError:
+            except (OSError, ssl.SSLError):
                 return
 
         g1 = gevent.spawn(session_to_remote)
@@ -225,7 +245,7 @@ def session_handler(sess: Session) -> None:
             gevent.wait([g1, g2], count=1)
         finally:
             gevent.killall([g1, g2], block=True)
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ssl.SSLError):
                 write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.CLOSE)
     finally:
         remote.close()
@@ -234,15 +254,17 @@ def session_handler(sess: Session) -> None:
 # ── connection lifecycle ───────────────────────────────────────────────────────
 
 
-def run_one_connection(slot_id: int) -> None:
-    with socket.create_connection((RELAY_HOST, RELAY_PORT)) as sock, connection_new(slot_id, sock) as conn:
-        set_keepalive(sock)
+def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
+    raw = socket.create_connection((RELAY_HOST, RELAY_PORT))
+    try:
+        sock = ctx.wrap_socket(raw, server_hostname=RELAY_SNI)
+    except (ssl.SSLError, OSError):
+        raw.close()
+        raise
 
-        write_frame(conn.sock, conn.write_lock, 0, FrameType.SYN, TOKEN.encode("ascii"))
-        _, ftype, _ = read_frame(sock)
-        if ftype != FrameType.ACK:
-            raise RuntimeError("bad handshake")
-        LOG.info("slot=%d connected", slot_id)
+    with sock, connection_new(slot_id, sock) as conn:
+        set_keepalive(sock)
+        LOG.info("slot=%d connected (TLS %s)", slot_id, sock.version())
 
         while True:
             sid, ftype, payload = read_frame(sock)
@@ -258,14 +280,14 @@ def run_one_connection(slot_id: int) -> None:
                     window_add(entry[0].window, inc)
 
 
-def slot_supervisor(slot_id: int, stop: gevent.event.Event) -> None:
+def slot_supervisor(slot_id: int, ctx: ssl.SSLContext, stop: gevent.event.Event) -> None:
     backoff = 1.0
 
     while not stop.is_set():
         try:
-            run_one_connection(slot_id)
+            run_one_connection(slot_id, ctx)
             backoff = 1.0
-        except (OSError, RuntimeError) as e:
+        except (OSError, ssl.SSLError, RuntimeError) as e:
             sleep_s = backoff * random.uniform(0.5, 1.5)
             LOG.info("slot=%d %s; reconnecting in %.1fs", slot_id, e, sleep_s)
             if stop.wait(timeout=sleep_s):
@@ -282,13 +304,13 @@ def slot_supervisor(slot_id: int, stop: gevent.event.Event) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    assert len(TOKEN.encode("ascii")) == TOKEN_LEN, (
-        f"TOKEN must be exactly {TOKEN_LEN} bytes"
-    )
 
+    ctx = make_client_ssl_context()
     stop = gevent.event.Event()
-    supervisors = [gevent.spawn(slot_supervisor, i, stop) for i in range(POOL_SIZE)]
-    LOG.info("pool size=%d token=%r", POOL_SIZE, TOKEN)
+    supervisors = [
+        gevent.spawn(slot_supervisor, i, ctx, stop) for i in range(POOL_SIZE)
+    ]
+    LOG.info("pool size=%d cert=%s", POOL_SIZE, AGENT_CERT)
 
     try:
         gevent.joinall(supervisors)

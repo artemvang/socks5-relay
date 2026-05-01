@@ -13,8 +13,6 @@ import struct
 import gevent.event
 import gevent.lock
 
-TOKEN_LEN = 4
-
 # Frame: sid uint32 | type uint8 | length uint16 | payload
 # uint16 length caps payload at 64 KiB - 1; data is read in 4 KiB chunks anyway.
 FRAME_HEADER = struct.Struct("!IBH")
@@ -29,8 +27,6 @@ EOF = None
 
 
 class FrameType(enum.IntEnum):
-    SYN = 0x42
-    ACK = 0x43
     DATA = 0x01
     CLOSE = 0x02
     WINDOW_UPDATE = 0x03

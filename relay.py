@@ -6,6 +6,7 @@ import typing as t
 import contextlib
 import logging
 import socket
+import ssl
 import dataclasses as dt
 
 import gevent
@@ -16,7 +17,6 @@ import gevent.server
 
 from protocol import (
     EOF,
-    TOKEN_LEN,
     WINDOW_UPDATE_STRUCT,
     FrameType,
     Window,
@@ -31,6 +31,12 @@ from protocol import (
 
 USERNAME = "admin"
 AGENT_HANDSHAKE_TIMEOUT = 30.0
+
+# mTLS material. Relay presents relay.{crt,key}; verifies agent client certs
+# against ca.crt; tenant id = agent cert subject CN.
+RELAY_CERT = "certs/relay.crt"
+RELAY_KEY = "certs/relay.key"
+AGENT_CA = "certs/ca.crt"
 
 LOG = logging.getLogger("relay")
 
@@ -49,7 +55,7 @@ class Session:
 @dt.dataclass(slots=True)
 class Agent:
     sock: socket.socket
-    token: str
+    tenant: str
     write_lock: gevent.lock.RLock
     sessions: dict[int, Session] = dt.field(default_factory=dict)
     alive: bool = True
@@ -62,6 +68,30 @@ class Registry:
     lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
     agents: dict[str, list[Agent]] = dt.field(default_factory=dict)
     rr_cursor: dict[str, int] = dt.field(default_factory=dict)
+
+
+# ── TLS ────────────────────────────────────────────────────────────────────────
+
+
+def make_server_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile=RELAY_CERT, keyfile=RELAY_KEY)
+    ctx.load_verify_locations(cafile=AGENT_CA)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def peer_cert_cn(sock: ssl.SSLSocket) -> str | None:
+    cert = sock.getpeercert()
+    if not cert:
+        return None
+    for rdn in cert.get("subject", ()):
+        for key, value in rdn:
+            if key == "commonName":
+                LOG.info("LOL %s", key)
+                return value
+    return None
 
 
 # ── agent operations ───────────────────────────────────────────────────────────
@@ -84,37 +114,37 @@ def agent_new_session(agent: Agent) -> t.Generator[Session, None, None]:
 
 @contextlib.contextmanager
 def registry_new_agent(
-    reg: Registry, sock: socket.socket, token: str, lock: gevent.lock.RLock
+    reg: Registry, sock: socket.socket, tenant: str, lock: gevent.lock.RLock
 ) -> t.Generator[Agent, None, None]:
-    agent = Agent(sock=sock, token=token, write_lock=lock)
+    agent = Agent(sock=sock, tenant=tenant, write_lock=lock)
     with reg.lock:
-        reg.agents.setdefault(token, []).append(agent)
+        reg.agents.setdefault(tenant, []).append(agent)
     try:
         yield agent
     finally:
         with reg.lock:
-            lst = reg.agents.get(token, [])
+            lst = reg.agents.get(tenant, [])
             if agent in lst:
                 lst.remove(agent)
             if not lst:
-                reg.agents.pop(token, None)
-                reg.rr_cursor.pop(token, None)
+                reg.agents.pop(tenant, None)
+                reg.rr_cursor.pop(tenant, None)
 
         agent.alive = False
         agent.sessions.clear()
         agent.dead.set()
 
 
-def registry_acquire_agent(reg: Registry, token: str) -> Agent | None:
-    """Round-robin pick of a live agent for the token."""
+def registry_acquire_agent(reg: Registry, tenant: str) -> Agent | None:
+    """Round-robin pick of a live agent for the tenant."""
     with reg.lock:
-        agents = reg.agents.get(token, [])
+        agents = reg.agents.get(tenant, [])
         live = [a for a in agents if a.alive]
         if not live:
             return None
-        cursor = reg.rr_cursor.get(token, 0)
+        cursor = reg.rr_cursor.get(tenant, 0)
         picked = live[cursor % len(live)]
-        reg.rr_cursor[token] = (cursor + 1) % len(live)
+        reg.rr_cursor[tenant] = (cursor + 1) % len(live)
         return picked
 
 
@@ -137,27 +167,26 @@ def agent_reader_loop(agent: Agent) -> None:
                 if sess is not None and len(payload) == WINDOW_UPDATE_STRUCT.size:
                     (inc,) = WINDOW_UPDATE_STRUCT.unpack(payload)
                     window_add(sess.window, inc)
-    except OSError as e:
+    except (OSError, ssl.SSLError) as e:
         LOG.info("agent reader exit: %s", e)
 
 
 def make_agent_handler(reg: Registry):
-    def handle(sock: socket.socket, _addr: tuple[str, int]) -> None:
-        sock.settimeout(AGENT_HANDSHAKE_TIMEOUT)
-        lock = gevent.lock.RLock()
-        try:
-            _, ftype, payload = read_frame(sock)
-            if ftype != FrameType.SYN or len(payload) < TOKEN_LEN:
-                return
-            token = payload[:TOKEN_LEN].decode("ascii")
-            write_frame(sock, lock, 0, FrameType.ACK)
-        except (OSError, UnicodeDecodeError):
+    def handle(sock: socket.socket, addr: tuple[str, int]) -> None:
+        # By the time this runs, gevent has completed the TLS handshake and
+        # verified the client cert against AGENT_CA. Identity = cert CN.
+        tenant = peer_cert_cn(sock) if isinstance(sock, ssl.SSLSocket) else None
+        if not tenant:
+            LOG.warning("agent %s: no peer cert CN; rejecting", addr)
             return
-        sock.settimeout(None)
-        set_keepalive(sock)
 
-        with registry_new_agent(reg, sock, token, lock) as agent:
+        set_keepalive(sock)
+        lock = gevent.lock.RLock()
+
+        LOG.info("agent connected tenant=%r from %s", tenant, addr)
+        with registry_new_agent(reg, sock, tenant, lock) as agent:
             agent_reader_loop(agent)
+        LOG.info("agent disconnected tenant=%r", tenant)
 
     return handle
 
@@ -182,30 +211,30 @@ def socks_auth(sock: socket.socket) -> str | None:
             return None
         uname = recv_exact(sock, ulen).decode("utf-8", errors="replace")
         plen = recv_exact(sock, 1)[0]
-        token = recv_exact(sock, plen).decode("utf-8", errors="replace")
+        tenant = recv_exact(sock, plen).decode("utf-8", errors="replace")
     except (OSError, UnicodeDecodeError):
         return None
 
     ok = uname == USERNAME
     sock.sendall(b"\x01\x00" if ok else b"\x01\x01")
-    return token if ok else None
+    return tenant if ok else None
 
 
 def make_socks_handler(reg: Registry):
     def handle(client_sock: socket.socket, _addr: tuple[str, int]) -> None:
-        token = socks_auth(client_sock)
-        if token is None:
+        tenant = socks_auth(client_sock)
+        if tenant is None:
             return
 
         set_keepalive(client_sock)
 
-        agent = registry_acquire_agent(reg, token)
+        agent = registry_acquire_agent(reg, tenant)
         if agent is None:
-            LOG.info("no agent for token=%r", token)
+            LOG.info("no agent for tenant=%r", tenant)
             return
 
         with agent_new_session(agent) as sess:
-            LOG.info("opened sid=%d token=%r", sess.sid, token)
+            LOG.info("opened sid=%d tenant=%r", sess.sid, tenant)
 
             def client_to_agent() -> None:
                 try:
@@ -217,7 +246,7 @@ def make_socks_handler(reg: Registry):
                         write_frame(
                             agent.sock, agent.write_lock, sess.sid, FrameType.DATA, data
                         )
-                except OSError:
+                except (OSError, ssl.SSLError):
                     return
 
             def agent_to_client() -> None:
@@ -236,7 +265,7 @@ def make_socks_handler(reg: Registry):
                                 FrameType.WINDOW_UPDATE,
                                 WINDOW_UPDATE_STRUCT.pack(inc),
                             )
-                except OSError:
+                except (OSError, ssl.SSLError):
                     return
 
             g1 = gevent.spawn(client_to_agent)
@@ -246,7 +275,7 @@ def make_socks_handler(reg: Registry):
             finally:
                 gevent.killall([g1, g2], block=True)
                 if agent.alive:
-                    with contextlib.suppress(OSError):
+                    with contextlib.suppress(OSError, ssl.SSLError):
                         write_frame(
                             agent.sock, agent.write_lock, sess.sid, FrameType.CLOSE
                         )
@@ -262,13 +291,15 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     reg = Registry()
 
+    agent_ssl = make_server_ssl_context()
+
     socks_server = gevent.server.StreamServer(
         ("0.0.0.0", 5555), make_socks_handler(reg)
     )
     agent_server = gevent.server.StreamServer(
-        ("0.0.0.0", 5556), make_agent_handler(reg)
+        ("0.0.0.0", 5556), make_agent_handler(reg), ssl_context=agent_ssl
     )
-    LOG.info("SOCKS on :5555, agent on :5556")
+    LOG.info("SOCKS on :5555 (plaintext), agent on :5556 (mTLS)")
 
     with socks_server, agent_server:
         socks_server.start()

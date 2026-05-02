@@ -91,6 +91,7 @@ class Registry:
 
 
 def make_server_ssl_context() -> ssl.SSLContext:
+    """Build the mTLS server context for the agent listener (TLS 1.3 + ALPN h2)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(ALPN_PROTOCOLS)
@@ -101,6 +102,7 @@ def make_server_ssl_context() -> ssl.SSLContext:
 
 
 def peer_cert_cn(sock: ssl.SSLSocket) -> str | None:
+    """Return the verified peer certificate's subject CN, or ``None`` if absent."""
     cert = sock.getpeercert()
     if not cert:
         return None
@@ -141,6 +143,7 @@ def stream_open(conn: AgentConn, host: str, port: int) -> Stream | None:
 
 
 def stream_reset(conn: AgentConn, sid: int) -> None:
+    """Send RST_STREAM and remove the stream from ``conn``. Idempotent."""
     with conn.write_lock:
         if conn.alive and sid in conn.streams:
             with contextlib.suppress(H2Error):
@@ -153,6 +156,7 @@ def stream_reset(conn: AgentConn, sid: int) -> None:
 
 
 def _dispatch(conn: AgentConn, ev: object) -> None:
+    """Apply one h2 event to ``conn``: route data to streams, update flow state."""
     match ev:
         case ResponseReceived(stream_id=sid, headers=headers) if sid in conn.streams:
             st = conn.streams[sid]
@@ -174,6 +178,7 @@ def _dispatch(conn: AgentConn, ev: object) -> None:
 
 
 def reader_loop(conn: AgentConn) -> None:
+    """Drain bytes from ``conn.sock``, feed them to h2, and dispatch events until close."""
     try:
         while conn.alive:
             data = conn.sock.recv(65536)
@@ -193,6 +198,7 @@ def reader_loop(conn: AgentConn) -> None:
 
 @contextlib.contextmanager
 def registry_register(reg: Registry, conn: AgentConn) -> t.Generator[None, None, None]:
+    """Add ``conn`` to ``reg`` for its tenant; on exit, deregister and tear down streams."""
     with reg.lock:
         reg.agents.setdefault(conn.tenant, []).append(conn)
     try:
@@ -215,6 +221,7 @@ def registry_register(reg: Registry, conn: AgentConn) -> t.Generator[None, None,
 
 
 def registry_pick(reg: Registry, tenant: str) -> AgentConn | None:
+    """Round-robin pick of a live agent connection for ``tenant``, or ``None`` if none registered."""
     with reg.lock:
         live = [a for a in reg.agents.get(tenant, ()) if a.alive]
         if not live:
@@ -228,6 +235,8 @@ def registry_pick(reg: Registry, tenant: str) -> AgentConn | None:
 
 
 def make_agent_handler(reg: Registry):
+    """Build the StreamServer handler for inbound agent TLS connections on :5556."""
+
     def handle(sock: socket.socket, addr: tuple[str, int]) -> None:
         if not isinstance(sock, ssl.SSLSocket):
             return
@@ -270,6 +279,7 @@ def make_agent_handler(reg: Registry):
 
 
 def socks_auth(sock: socket.socket) -> str | None:
+    """Run the SOCKS5 user/pass subnegotiation. Return the password (tenant id) on success."""
     try:
         ver, nmethods = recv_exact(sock, 2)
         if ver != 0x05:
@@ -293,6 +303,7 @@ def socks_auth(sock: socket.socket) -> str | None:
 
 
 def socks_parse_connect(sock: socket.socket) -> tuple[tuple[str, int] | None, int]:
+    """Parse a SOCKS5 CONNECT request. Return ``((host, port), 0x00)`` or ``(None, error_code)``."""
     ver, cmd, _, atyp = recv_exact(sock, 4)
     if ver != 0x05 or cmd != 0x01:
         return None, SOCKS_NOT_SUPPORTED
@@ -311,15 +322,19 @@ def socks_parse_connect(sock: socket.socket) -> tuple[tuple[str, int] | None, in
 
 
 def socks_reply(code: int) -> bytes:
+    """Build a SOCKS5 CONNECT reply packet with bind addr/port zeroed out."""
     return struct.pack("!BBBBIH", 0x05, code, 0x00, 0x01, 0, 0)
 
 
 def _send_socks_reply(sock: socket.socket, code: int) -> None:
+    """Best-effort send of a SOCKS5 reply; swallow errors when the client is gone."""
     with contextlib.suppress(OSError):
         sock.sendall(socks_reply(code))
 
 
 def make_socks_handler(reg: Registry):
+    """Build the StreamServer handler for inbound SOCKS5 client connections on :5555."""
+
     def handle(client_sock: socket.socket, _addr: tuple[str, int]) -> None:
         tenant = socks_auth(client_sock)
         if tenant is None:
@@ -398,6 +413,7 @@ def make_socks_handler(reg: Registry):
 
 
 def main() -> None:
+    """Bring up the SOCKS5 (:5555) and agent (:5556) listeners and run forever."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     reg = Registry()
     agent_ssl = make_server_ssl_context()

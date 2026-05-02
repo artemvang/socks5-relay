@@ -79,6 +79,7 @@ class Conn:
 
 
 def make_client_ssl_context() -> ssl.SSLContext:
+    """Build the mTLS client context used for outbound agent → relay connections."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(ALPN_PROTOCOLS)
@@ -93,6 +94,7 @@ def make_client_ssl_context() -> ssl.SSLContext:
 
 
 def send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> None:
+    """Send a HEADERS frame with only ``:status`` set; used for early-rejection responses."""
     with conn.write_lock:
         if not conn.alive:
             return
@@ -102,6 +104,7 @@ def send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> N
 
 
 def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
+    """Service one CONNECT stream: dial the target, send :status 200, pump bytes both ways."""
     if method != "CONNECT" or not authority:
         send_status(conn, st.sid, "400")
         return
@@ -175,6 +178,7 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
 
 
 def _spawn_stream(conn: Conn, sid: int, headers: list[tuple[str, str]]) -> Stream:
+    """Register a new stream for ``sid`` and spawn its handler greenlet."""
     hdrs = dict(headers)
     st = Stream(sid=sid)
     conn.streams[sid] = st
@@ -187,6 +191,7 @@ def _spawn_stream(conn: Conn, sid: int, headers: list[tuple[str, str]]) -> Strea
 
 
 def _dispatch(conn: Conn, ev: object) -> None:
+    """Apply one h2 event to ``conn``: open new streams, route data, update flow state."""
     match ev:
         case RequestReceived(stream_id=sid, headers=headers):
             _spawn_stream(conn, sid, headers)
@@ -211,6 +216,7 @@ def _dispatch(conn: Conn, ev: object) -> None:
 
 
 def reader_loop(conn: Conn) -> None:
+    """Drain bytes from ``conn.sock``, feed them to h2, and dispatch events until close."""
     try:
         while conn.alive:
             data = conn.sock.recv(65536)
@@ -229,6 +235,7 @@ def reader_loop(conn: Conn) -> None:
 
 
 def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
+    """Open one mTLS+H2 connection to the relay and run its reader loop until it dies."""
     raw = socket.create_connection((RELAY_HOST, RELAY_PORT))
     try:
         sock = ctx.wrap_socket(raw, server_hostname=RELAY_SNI)
@@ -288,6 +295,7 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
 def slot_supervisor(
     slot_id: int, ctx: ssl.SSLContext, stop: gevent.event.Event
 ) -> None:
+    """Keep one pool slot connected; reconnect with jittered exponential backoff on failure."""
     backoff = 1.0
     while not stop.is_set():
         try:
@@ -309,6 +317,7 @@ def slot_supervisor(
 
 
 def main() -> None:
+    """Spawn ``POOL_SIZE`` slot supervisors and wait for them (Ctrl-C to stop)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
     ctx = make_client_ssl_context()

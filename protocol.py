@@ -29,6 +29,7 @@ CONN_WINDOW_BUMP = 16 << 20
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
+    """Read exactly ``n`` bytes from ``sock`` or raise ``ConnectionError`` on short read."""
     buf = bytearray(n)
     view = memoryview(buf)
     pos = 0
@@ -41,6 +42,7 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 def set_keepalive(sock: socket.socket) -> None:
+    """Enable TCP keepalive with aggressive probe timing for fast dead-peer detection."""
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     with contextlib.suppress(OSError, AttributeError):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
@@ -58,6 +60,7 @@ def authority_for(host: str, port: int) -> str:
 
 
 def parse_authority(s: str) -> tuple[str, int]:
+    """Split an HTTP/2 :authority value into (host, port). Strips IPv6 brackets."""
     if s.startswith("["):
         end = s.index("]")
         return s[1:end], int(s[end + 2 :])

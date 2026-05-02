@@ -28,6 +28,9 @@ from h2.settings import SettingCodes
 
 from protocol import (
     ALPN_PROTOCOLS,
+    CHUNK,
+    CONN_WINDOW_BUMP,
+    INITIAL_WINDOW,
     h2_ack,
     h2_flush,
     h2_send_data,
@@ -40,9 +43,6 @@ RELAY_PORT = 5556
 CONNECT_TIMEOUT = 30.0
 POOL_SIZE = 8
 MAX_BACKOFF = 30.0
-CHUNK = 4096
-INITIAL_WINDOW = 1 << 20
-CONN_WINDOW_BUMP = 16 << 20
 
 # mTLS material. Agent presents agent-<tenant>.{crt,key}; verifies relay cert
 # against ca.crt. Tenant id = agent cert subject CN.
@@ -61,6 +61,7 @@ LOG = logging.getLogger("agent")
 class Stream:
     sid: int
     inbox: gevent.queue.Queue = dt.field(default_factory=gevent.queue.Queue)
+    greenlet: gevent.Greenlet | None = None
 
 
 @dt.dataclass
@@ -70,7 +71,7 @@ class Conn:
     h2: H2Connection
     write_lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
     flow_event: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
-    streams: dict[int, tuple[Stream, gevent.Greenlet]] = dt.field(default_factory=dict)
+    streams: dict[int, Stream] = dt.field(default_factory=dict)
     alive: bool = True
 
 
@@ -91,7 +92,7 @@ def make_client_ssl_context() -> ssl.SSLContext:
 # ── stream handler (per CONNECT request) ───────────────────────────────────────
 
 
-def _send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> None:
+def send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> None:
     with conn.write_lock:
         if not conn.alive:
             return
@@ -102,21 +103,21 @@ def _send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> 
 
 def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
     if method != "CONNECT" or not authority:
-        _send_status(conn, st.sid, "400")
+        send_status(conn, st.sid, "400")
         return
 
     try:
         host, port = parse_authority(authority)
     except (ValueError, IndexError):
-        _send_status(conn, st.sid, "400")
+        send_status(conn, st.sid, "400")
         return
 
     LOG.info("sid=%d CONNECT %s:%d", st.sid, host, port)
     try:
         remote = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
-    except (OSError, socket.timeout) as e:
+    except OSError as e:
         LOG.info("sid=%d connect failed: %s", st.sid, e)
-        _send_status(conn, st.sid, "502")
+        send_status(conn, st.sid, "502")
         return
 
     remote.settimeout(None)
@@ -140,7 +141,7 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
                     data, flow_len = item
                     remote.sendall(data)
                     h2_ack(conn, st.sid, flow_len)
-            except (OSError, ssl.SSLError):
+            except OSError:
                 return
 
         def remote_to_stream() -> None:
@@ -152,7 +153,7 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
                         return
                     if not h2_send_data(conn, st.sid, data):
                         return
-            except (OSError, ssl.SSLError):
+            except OSError:
                 return
 
         g1 = gevent.spawn(stream_to_remote)
@@ -173,42 +174,45 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
 # ── reader loop ────────────────────────────────────────────────────────────────
 
 
+def _spawn_stream(conn: Conn, sid: int, headers: list[tuple[str, str]]) -> Stream:
+    hdrs = dict(headers)
+    st = Stream(sid=sid)
+    conn.streams[sid] = st
+    g = gevent.spawn(
+        stream_handler, conn, st, hdrs.get(":method", ""), hdrs.get(":authority", "")
+    )
+    g.link(lambda _gl: conn.streams.pop(sid, None))
+    st.greenlet = g
+    return st
+
+
 def _dispatch(conn: Conn, ev: object) -> None:
-    if isinstance(ev, RequestReceived):
-        sid = ev.stream_id
-        method = ""
-        authority = ""
-        for k, v in ev.headers:
-            if k == ":method":
-                method = v
-            elif k == ":authority":
-                authority = v
-        st = Stream(sid=sid)
-        g = gevent.spawn(stream_handler, conn, st, method, authority)
-        g.link(lambda _gl, s=sid: conn.streams.pop(s, None))
-        conn.streams[sid] = (st, g)
-    elif isinstance(ev, DataReceived):
-        entry = conn.streams.get(ev.stream_id)
-        if entry is not None:
-            entry[0].inbox.put((ev.data, ev.flow_controlled_length))
-    elif isinstance(ev, StreamEnded):
-        entry = conn.streams.get(ev.stream_id)
-        if entry is not None:
-            entry[0].inbox.put(None)
-    elif isinstance(ev, StreamReset):
-        entry = conn.streams.pop(ev.stream_id, None)
-        if entry is not None:
-            entry[0].inbox.put(None)
-            entry[1].kill(block=False)
-    elif isinstance(ev, WindowUpdated):
-        conn.flow_event.set()
-    elif isinstance(ev, ConnectionTerminated):
-        conn.alive = False
+    match ev:
+        case RequestReceived(stream_id=sid, headers=headers):
+            _spawn_stream(conn, sid, headers)
+        case DataReceived(stream_id=sid, data=data, flow_controlled_length=flow_len):
+            st = conn.streams.get(sid)
+            if st is not None:
+                st.inbox.put((data, flow_len))
+        case StreamEnded(stream_id=sid):
+            st = conn.streams.get(sid)
+            if st is not None:
+                st.inbox.put(None)
+        case StreamReset(stream_id=sid):
+            st = conn.streams.pop(sid, None)
+            if st is not None:
+                st.inbox.put(None)
+                if st.greenlet is not None:
+                    st.greenlet.kill(block=False)
+        case WindowUpdated():
+            conn.flow_event.set()
+        case ConnectionTerminated():
+            conn.alive = False
 
 
 def reader_loop(conn: Conn) -> None:
     try:
-        while True:
+        while conn.alive:
             data = conn.sock.recv(65536)
             if not data:
                 break
@@ -217,7 +221,7 @@ def reader_loop(conn: Conn) -> None:
                 h2_flush(conn)
             for ev in events:
                 _dispatch(conn, ev)
-    except (OSError, ssl.SSLError, H2Error) as e:
+    except (OSError, H2Error) as e:
         LOG.info("slot=%d reader exit: %s", conn.slot_id, e)
 
 
@@ -228,7 +232,7 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
     raw = socket.create_connection((RELAY_HOST, RELAY_PORT))
     try:
         sock = ctx.wrap_socket(raw, server_hostname=RELAY_SNI)
-    except (ssl.SSLError, OSError):
+    except OSError:
         raw.close()
         raise
 
@@ -237,12 +241,16 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         raise RuntimeError(f"alpn != h2: {sock.selected_alpn_protocol()!r}")
 
     set_keepalive(sock)
-    h2_conn = H2Connection(
-        config=H2Configuration(client_side=False, header_encoding="utf-8")
-    )
     flow_event = gevent.event.Event()
     flow_event.set()
-    conn = Conn(slot_id=slot_id, sock=sock, h2=h2_conn, flow_event=flow_event)
+    conn = Conn(
+        slot_id=slot_id,
+        sock=sock,
+        h2=H2Connection(
+            config=H2Configuration(client_side=False, header_encoding="utf-8")
+        ),
+        flow_event=flow_event,
+    )
 
     with conn.write_lock:
         conn.h2.initiate_connection()
@@ -265,10 +273,13 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         conn.alive = False
         conn.flow_event.set()
         pending = list(conn.streams.values())
-        for st, g in pending:
+        for st in pending:
             st.inbox.put(None)
-            g.kill(block=False)
-        gevent.joinall([g for _, g in pending], timeout=5)
+            if st.greenlet is not None:
+                st.greenlet.kill(block=False)
+        gevent.joinall(
+            [st.greenlet for st in pending if st.greenlet is not None], timeout=5
+        )
         conn.streams.clear()
         with contextlib.suppress(OSError):
             sock.close()
@@ -278,12 +289,11 @@ def slot_supervisor(
     slot_id: int, ctx: ssl.SSLContext, stop: gevent.event.Event
 ) -> None:
     backoff = 1.0
-
     while not stop.is_set():
         try:
             run_one_connection(slot_id, ctx)
             backoff = 1.0
-        except (OSError, ssl.SSLError, RuntimeError, H2Error) as e:
+        except (OSError, RuntimeError, H2Error) as e:
             sleep_s = backoff * random.uniform(0.5, 1.5)
             LOG.info("slot=%d %s; reconnecting in %.1fs", slot_id, e, sleep_s)
             if stop.wait(timeout=sleep_s):

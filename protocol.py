@@ -6,12 +6,26 @@ otherwise ``socket`` here binds to the unpatched stdlib and blocks the hub.
 
 import contextlib
 import socket
+import ssl
 import typing as t
 
+import gevent.event
+import gevent.lock
+from h2.connection import H2Connection
 from h2.exceptions import H2Error
 
-# ALPN advertised by both sides on the agent ↔ relay TLS connection.
+# ALPN advertised on the agent ↔ relay TLS connection.
 ALPN_PROTOCOLS = ["h2"]
+
+# Per-side socket read size for client/target traffic.
+CHUNK = 4096
+# Per-stream HTTP/2 receive window (advertised via SETTINGS_INITIAL_WINDOW_SIZE).
+INITIAL_WINDOW = 1 << 20
+# Connection-level receive window bump applied at startup (default is 64 KiB).
+CONN_WINDOW_BUMP = 16 << 20
+
+
+# ── socket helpers ─────────────────────────────────────────────────────────────
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -33,6 +47,9 @@ def set_keepalive(sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
 
 
+# ── HTTP/2 :authority formatting ───────────────────────────────────────────────
+
+
 def authority_for(host: str, port: int) -> str:
     """Format host:port for HTTP/2 :authority. Brackets IPv6 literals."""
     if ":" in host:
@@ -49,23 +66,36 @@ def parse_authority(s: str) -> tuple[str, int]:
 
 
 # ── HTTP/2 IO helpers ──────────────────────────────────────────────────────────
-# Both sides share this pattern: a single H2Connection, a write lock that
-# serializes any state mutation + sock.sendall, and a connection-wide event
-# pulsed on WindowUpdated to wake stalled writers.
-#
-# `conn` here is a duck-typed object exposing: h2 (H2Connection), sock,
-# write_lock (RLock), flow_event (Event), alive (bool), streams (dict keyed by
-# stream id). Both relay's AgentConn and agent's Conn satisfy this.
+# Both sides share a single H2Connection, a write lock that serializes any
+# state mutation + sock.sendall, and a connection-wide event pulsed on
+# WindowUpdated to wake stalled writers.
 
 
-def h2_flush(conn: t.Any) -> None:
+class H2Conn(t.Protocol):
+    """Structural type for the per-connection state passed to h2_* helpers.
+
+    Both relay's AgentConn and agent's Conn satisfy this protocol.
+    """
+
+    h2: H2Connection
+    sock: ssl.SSLSocket
+    write_lock: gevent.lock.RLock
+    flow_event: gevent.event.Event
+    alive: bool
+
+    # Read-only / covariant: helpers only do `sid in conn.streams`.
+    @property
+    def streams(self) -> t.Container[int]: ...
+
+
+def h2_flush(conn: H2Conn) -> None:
     """Send any pending H2 bytes. MUST hold conn.write_lock."""
     out = conn.h2.data_to_send()
     if out:
         conn.sock.sendall(out)
 
 
-def h2_send_data(conn: t.Any, sid: int, data: bytes, end_stream: bool = False) -> bool:
+def h2_send_data(conn: H2Conn, sid: int, data: bytes, end_stream: bool = False) -> bool:
     """Push bytes to a stream, blocking on flow control. Returns False if stream is gone."""
     pos = 0
     n = len(data)
@@ -96,7 +126,7 @@ def h2_send_data(conn: t.Any, sid: int, data: bytes, end_stream: bool = False) -
     return conn.alive
 
 
-def h2_ack(conn: t.Any, sid: int, flow_length: int) -> None:
+def h2_ack(conn: H2Conn, sid: int, flow_length: int) -> None:
     """Ack consumed bytes back to peer (sends WINDOW_UPDATE if needed)."""
     if flow_length <= 0:
         return

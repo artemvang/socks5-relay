@@ -5,14 +5,20 @@ otherwise ``socket`` here binds to the unpatched stdlib and blocks the hub.
 """
 
 import contextlib
+import logging
 import socket
 import ssl
+import struct
+import time
 import typing as t
 
+import gevent
 import gevent.event
 import gevent.lock
 from h2.connection import H2Connection
 from h2.exceptions import H2Error
+
+LOG = logging.getLogger("h2io")
 
 # ALPN advertised on the agent ↔ relay TLS connection.
 ALPN_PROTOCOLS = ["h2"]
@@ -23,6 +29,10 @@ CHUNK = 4096
 INITIAL_WINDOW = 1 << 20
 # Connection-level receive window bump applied at startup (default is 64 KiB).
 CONN_WINDOW_BUMP = 16 << 20
+
+# Idle keepalive: send PING every PING_INTERVAL; declare conn dead if the ACK
+# hasn't arrived after another PING_INTERVAL has elapsed.
+PING_INTERVAL = 30.0
 
 
 # ── socket helpers ─────────────────────────────────────────────────────────────
@@ -47,6 +57,12 @@ def set_keepalive(sock: socket.socket) -> None:
     with contextlib.suppress(OSError, AttributeError):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+
+
+def set_nodelay(sock: socket.socket) -> None:
+    """Disable Nagle so small writes (h2 frames, interactive traffic) ship immediately."""
+    with contextlib.suppress(OSError, AttributeError):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 # ── HTTP/2 :authority formatting ───────────────────────────────────────────────
@@ -85,6 +101,9 @@ class H2Conn(t.Protocol):
     write_lock: gevent.lock.RLock
     flow_event: gevent.event.Event
     alive: bool
+    # Monotonic timestamp of the most recent unanswered PING, or None.
+    # Set by ``pinger_loop``; cleared by the reader on PingAckReceived.
+    pending_ping: float | None
 
     # Read-only / covariant: helpers only do `sid in conn.streams`.
     @property
@@ -129,6 +148,20 @@ def h2_send_data(conn: H2Conn, sid: int, data: bytes, end_stream: bool = False) 
     return conn.alive
 
 
+def h2_goaway(conn: H2Conn, error_code: int = 0) -> None:
+    """Send a GOAWAY frame. Peer should finish in-flight streams then close. Best-effort.
+
+    error_code=0 (NO_ERROR) for graceful shutdown; non-zero (e.g. PROTOCOL_ERROR)
+    when tearing down due to peer misbehaviour.
+    """
+    with conn.write_lock:
+        if not conn.alive:
+            return
+        with contextlib.suppress(H2Error, OSError):
+            conn.h2.close_connection(error_code=error_code)
+            h2_flush(conn)
+
+
 def h2_ack(conn: H2Conn, sid: int, flow_length: int) -> None:
     """Ack consumed bytes back to peer (sends WINDOW_UPDATE if needed)."""
     if flow_length <= 0:
@@ -139,3 +172,32 @@ def h2_ack(conn: H2Conn, sid: int, flow_length: int) -> None:
         with contextlib.suppress(H2Error):
             conn.h2.acknowledge_received_data(flow_length, sid)
             h2_flush(conn)
+
+
+def pinger_loop(conn: H2Conn, label: str = "") -> None:
+    """Send keepalive PINGs every ``PING_INTERVAL`` seconds.
+
+    If the previous PING is still unacked when the next interval elapses, the
+    peer is presumed dead: mark ``conn.alive = False`` and shut down the
+    socket so the reader loop exits.
+    """
+    while conn.alive:
+        now = time.monotonic()
+        with conn.write_lock:
+            if not conn.alive:
+                return
+            try:
+                conn.h2.ping(struct.pack("!d", now))
+                h2_flush(conn)
+                conn.pending_ping = now
+            except (H2Error, OSError):
+                return
+        gevent.sleep(PING_INTERVAL)
+        if not conn.alive:
+            return
+        if conn.pending_ping == now:
+            LOG.info("ping timeout %s; closing connection", label)
+            conn.alive = False
+            with contextlib.suppress(OSError):
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            return

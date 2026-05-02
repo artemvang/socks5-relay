@@ -18,12 +18,15 @@ from h2.connection import H2Connection
 from h2.events import (
     ConnectionTerminated,
     DataReceived,
+    PingAckReceived,
+    RemoteSettingsChanged,
     RequestReceived,
     StreamEnded,
     StreamReset,
     WindowUpdated,
 )
-from h2.exceptions import H2Error
+from h2.errors import ErrorCodes
+from h2.exceptions import H2Error, ProtocolError
 from h2.settings import SettingCodes
 
 from protocol import (
@@ -33,9 +36,12 @@ from protocol import (
     INITIAL_WINDOW,
     h2_ack,
     h2_flush,
+    h2_goaway,
     h2_send_data,
     parse_authority,
+    pinger_loop,
     set_keepalive,
+    set_nodelay,
 )
 
 RELAY_HOST = "localhost"
@@ -52,6 +58,10 @@ RELAY_CA = "certs/ca.crt"
 RELAY_SNI = "relay"
 
 LOG = logging.getLogger("agent")
+
+# Live connections by slot id; populated by run_one_connection so main() can
+# fan a GOAWAY out to every slot during graceful shutdown.
+LIVE_CONNS: dict[int, "Conn"] = {}
 
 
 # ── data classes ───────────────────────────────────────────────────────────────
@@ -73,6 +83,7 @@ class Conn:
     flow_event: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
     streams: dict[int, Stream] = dt.field(default_factory=dict)
     alive: bool = True
+    pending_ping: float | None = None
 
 
 # ── TLS ────────────────────────────────────────────────────────────────────────
@@ -125,6 +136,7 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
 
     remote.settimeout(None)
     set_keepalive(remote)
+    set_nodelay(remote)
 
     try:
         with conn.write_lock:
@@ -209,8 +221,13 @@ def _dispatch(conn: Conn, ev: object) -> None:
                 st.inbox.put(None)
                 if st.greenlet is not None:
                     st.greenlet.kill(block=False)
-        case WindowUpdated():
+        case WindowUpdated() | RemoteSettingsChanged():
+            # WindowUpdated: peer added credit. RemoteSettingsChanged: peer
+            # may have raised INITIAL_WINDOW_SIZE which retroactively grows
+            # all live streams' send windows. Either way: wake stalled writers.
             conn.flow_event.set()
+        case PingAckReceived():
+            conn.pending_ping = None
         case ConnectionTerminated():
             conn.alive = False
 
@@ -227,6 +244,9 @@ def reader_loop(conn: Conn) -> None:
                 h2_flush(conn)
             for ev in events:
                 _dispatch(conn, ev)
+    except ProtocolError as e:
+        LOG.info("slot=%d reader protocol error: %s", conn.slot_id, e)
+        h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
     except (OSError, H2Error) as e:
         LOG.info("slot=%d reader exit: %s", conn.slot_id, e)
 
@@ -248,6 +268,7 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         raise RuntimeError(f"alpn != h2: {sock.selected_alpn_protocol()!r}")
 
     set_keepalive(sock)
+    set_nodelay(sock)
     flow_event = gevent.event.Event()
     flow_event.set()
     conn = Conn(
@@ -274,9 +295,13 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
 
     LOG.info("slot=%d connected (TLS %s)", slot_id, sock.version())
 
+    LIVE_CONNS[slot_id] = conn
+    pinger = gevent.spawn(pinger_loop, conn, f"slot={slot_id}")
     try:
         reader_loop(conn)
     finally:
+        LIVE_CONNS.pop(slot_id, None)
+        pinger.kill(block=False)
         conn.alive = False
         conn.flow_event.set()
         pending = list(conn.streams.values())
@@ -330,8 +355,11 @@ def main() -> None:
     try:
         gevent.joinall(supervisors)
     except KeyboardInterrupt:
-        LOG.info("shutting down")
+        LOG.info("graceful shutdown: GOAWAY all slots, drain, exit")
         stop.set()
+        for conn in list(LIVE_CONNS.values()):
+            h2_goaway(conn)
+        gevent.sleep(2)  # drain in-flight streams
         gevent.joinall(supervisors, timeout=1)
 
 

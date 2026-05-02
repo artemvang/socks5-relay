@@ -20,12 +20,16 @@ from h2.connection import H2Connection
 from h2.events import (
     ConnectionTerminated,
     DataReceived,
+    PingAckReceived,
+    PushedStreamReceived,
+    RemoteSettingsChanged,
     ResponseReceived,
     StreamEnded,
     StreamReset,
     WindowUpdated,
 )
-from h2.exceptions import H2Error
+from h2.errors import ErrorCodes
+from h2.exceptions import H2Error, ProtocolError
 from h2.settings import SettingCodes
 
 from protocol import (
@@ -36,9 +40,12 @@ from protocol import (
     authority_for,
     h2_ack,
     h2_flush,
+    h2_goaway,
     h2_send_data,
+    pinger_loop,
     recv_exact,
     set_keepalive,
+    set_nodelay,
 )
 
 USERNAME = "admin"
@@ -78,6 +85,7 @@ class AgentConn:
     streams: dict[int, Stream] = dt.field(default_factory=dict)
     alive: bool = True
     dead: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
+    pending_ping: float | None = None
 
 
 @dt.dataclass
@@ -171,8 +179,20 @@ def _dispatch(conn: AgentConn, ev: object) -> None:
             if st is not None:
                 st.inbox.put(None)
                 st.response_event.set()
-        case WindowUpdated():
+        case WindowUpdated() | RemoteSettingsChanged():
+            # WindowUpdated: peer added credit. RemoteSettingsChanged: peer
+            # may have raised INITIAL_WINDOW_SIZE which retroactively grows
+            # all live streams' send windows. Either way: wake stalled writers.
             conn.flow_event.set()
+        case PushedStreamReceived(pushed_stream_id=pushed_sid):
+            # We disable push via SETTINGS_ENABLE_PUSH=0; if a peer pushes
+            # anyway, kill the stream rather than leak it.
+            with conn.write_lock:
+                with contextlib.suppress(H2Error):
+                    conn.h2.reset_stream(pushed_sid)
+                    h2_flush(conn)
+        case PingAckReceived():
+            conn.pending_ping = None
         case ConnectionTerminated():
             conn.alive = False
 
@@ -189,6 +209,9 @@ def reader_loop(conn: AgentConn) -> None:
                 h2_flush(conn)
             for ev in events:
                 _dispatch(conn, ev)
+    except ProtocolError as e:
+        LOG.info("reader protocol error tenant=%r: %s", conn.tenant, e)
+        h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
     except (OSError, H2Error) as e:
         LOG.info("reader exit tenant=%r: %s", conn.tenant, e)
 
@@ -249,6 +272,7 @@ def make_agent_handler(reg: Registry):
             return
 
         set_keepalive(sock)
+        set_nodelay(sock)
         flow_event = gevent.event.Event()
         flow_event.set()
         conn = AgentConn(
@@ -263,13 +287,23 @@ def make_agent_handler(reg: Registry):
 
         with conn.write_lock:
             conn.h2.initiate_connection()
-            conn.h2.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: INITIAL_WINDOW})
+            conn.h2.update_settings(
+                {
+                    SettingCodes.INITIAL_WINDOW_SIZE: INITIAL_WINDOW,
+                    # h2 default for clients is 1; we never want push.
+                    SettingCodes.ENABLE_PUSH: 0,
+                }
+            )
             conn.h2.increment_flow_control_window(CONN_WINDOW_BUMP)
             h2_flush(conn)
 
         LOG.info("agent connected tenant=%r from %s", tenant, addr)
-        with registry_register(reg, conn):
-            reader_loop(conn)
+        pinger = gevent.spawn(pinger_loop, conn, f"tenant={tenant!r}")
+        try:
+            with registry_register(reg, conn):
+                reader_loop(conn)
+        finally:
+            pinger.kill(block=False)
         LOG.info("agent disconnected tenant=%r", tenant)
 
     return handle
@@ -350,6 +384,7 @@ def make_socks_handler(reg: Registry):
 
         host, port = target
         set_keepalive(client_sock)
+        set_nodelay(client_sock)
 
         agent = registry_pick(reg, tenant)
         if agent is None:
@@ -429,7 +464,19 @@ def main() -> None:
     with socks_server, agent_server:
         socks_server.start()
         agent_server.start()
-        gevent.wait()
+        try:
+            gevent.wait()
+        except KeyboardInterrupt:
+            LOG.info("graceful shutdown: stop accept, GOAWAY agents, drain")
+            # Refuse new connections but keep existing handlers running so the
+            # GOAWAY frame + in-flight streams can finish.
+            socks_server.stop_accepting()
+            agent_server.stop_accepting()
+            with reg.lock:
+                live_agents = [a for lst in reg.agents.values() for a in lst]
+            for a in live_agents:
+                h2_goaway(a)
+            gevent.sleep(2)  # drain in-flight streams; `with` exit then kills the rest
 
 
 if __name__ == "__main__":

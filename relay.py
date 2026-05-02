@@ -32,29 +32,15 @@ from h2.errors import ErrorCodes
 from h2.exceptions import H2Error, ProtocolError
 from h2.settings import SettingCodes
 
-from protocol import (
-    ALPN_PROTOCOLS,
-    CHUNK,
-    CONN_WINDOW_BUMP,
-    INITIAL_WINDOW,
-    authority_for,
-    h2_ack,
-    h2_flush,
-    h2_goaway,
-    h2_send_data,
-    pinger_loop,
-    recv_exact,
-    set_keepalive,
-    set_nodelay,
-)
+import protocol
 
-USERNAME = "admin"
+USERNAME: str = "admin"
 
 # mTLS material. Relay presents relay.{crt,key}; verifies agent client certs
 # against ca.crt; tenant id = agent cert subject CN.
-RELAY_CERT = "certs/relay.crt"
-RELAY_KEY = "certs/relay.key"
-AGENT_CA = "certs/ca.crt"
+RELAY_CERT: str = "certs/relay.crt"
+RELAY_KEY: str = "certs/relay.key"
+AGENT_CA: str = "certs/ca.crt"
 
 SOCKS_OK = 0x00
 SOCKS_FAIL = 0x05
@@ -102,7 +88,7 @@ def make_server_ssl_context() -> ssl.SSLContext:
     """Build the mTLS server context for the agent listener (TLS 1.3 + ALPN h2)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.set_alpn_protocols(ALPN_PROTOCOLS)
+    ctx.set_alpn_protocols(protocol.ALPN_PROTOCOLS)
     ctx.load_cert_chain(certfile=RELAY_CERT, keyfile=RELAY_KEY)
     ctx.load_verify_locations(cafile=AGENT_CA)
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -140,11 +126,11 @@ def stream_open(conn: AgentConn, host: str, port: int) -> Stream | None:
                 (":method", "CONNECT"),
                 (":scheme", "https"),
                 (":path", "/"),
-                (":authority", authority_for(host, port)),
+                (":authority", protocol.authority_for(host, port)),
                 (":protocol", "bytestream"),
             ],
         )
-        h2_flush(conn)
+        protocol.h2_flush(conn)
         st = Stream(sid=sid)
         conn.streams[sid] = st
         return st
@@ -156,7 +142,7 @@ def stream_reset(conn: AgentConn, sid: int) -> None:
         if conn.alive and sid in conn.streams:
             with contextlib.suppress(H2Error):
                 conn.h2.reset_stream(sid)
-                h2_flush(conn)
+                protocol.h2_flush(conn)
         conn.streams.pop(sid, None)
 
 
@@ -190,7 +176,7 @@ def _dispatch(conn: AgentConn, ev: object) -> None:
             with conn.write_lock:
                 with contextlib.suppress(H2Error):
                     conn.h2.reset_stream(pushed_sid)
-                    h2_flush(conn)
+                    protocol.h2_flush(conn)
         case PingAckReceived():
             conn.pending_ping = None
         case ConnectionTerminated():
@@ -206,12 +192,12 @@ def reader_loop(conn: AgentConn) -> None:
                 break
             with conn.write_lock:
                 events = conn.h2.receive_data(data)
-                h2_flush(conn)
+                protocol.h2_flush(conn)
             for ev in events:
                 _dispatch(conn, ev)
     except ProtocolError as e:
         LOG.info("reader protocol error tenant=%r: %s", conn.tenant, e)
-        h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
+        protocol.h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
     except (OSError, H2Error) as e:
         LOG.info("reader exit tenant=%r: %s", conn.tenant, e)
 
@@ -271,8 +257,8 @@ def make_agent_handler(reg: Registry):
             LOG.warning("agent %s: no peer cert CN; rejecting", addr)
             return
 
-        set_keepalive(sock)
-        set_nodelay(sock)
+        protocol.set_keepalive(sock)
+        protocol.set_nodelay(sock)
         flow_event = gevent.event.Event()
         flow_event.set()
         conn = AgentConn(
@@ -289,16 +275,16 @@ def make_agent_handler(reg: Registry):
             conn.h2.initiate_connection()
             conn.h2.update_settings(
                 {
-                    SettingCodes.INITIAL_WINDOW_SIZE: INITIAL_WINDOW,
+                    SettingCodes.INITIAL_WINDOW_SIZE: protocol.INITIAL_WINDOW,
                     # h2 default for clients is 1; we never want push.
                     SettingCodes.ENABLE_PUSH: 0,
                 }
             )
-            conn.h2.increment_flow_control_window(CONN_WINDOW_BUMP)
-            h2_flush(conn)
+            conn.h2.increment_flow_control_window(protocol.CONN_WINDOW_BUMP)
+            protocol.h2_flush(conn)
 
         LOG.info("agent connected tenant=%r from %s", tenant, addr)
-        pinger = gevent.spawn(pinger_loop, conn, f"tenant={tenant!r}")
+        pinger = gevent.spawn(protocol.pinger_loop, conn, f"tenant={tenant!r}")
         try:
             with registry_register(reg, conn):
                 reader_loop(conn)
@@ -315,20 +301,20 @@ def make_agent_handler(reg: Registry):
 def socks_auth(sock: socket.socket) -> str | None:
     """Run the SOCKS5 user/pass subnegotiation. Return the password (tenant id) on success."""
     try:
-        ver, nmethods = recv_exact(sock, 2)
+        ver, nmethods = protocol.recv_exact(sock, 2)
         if ver != 0x05:
             return None
-        methods = recv_exact(sock, nmethods)
+        methods = protocol.recv_exact(sock, nmethods)
         if 0x02 not in methods:
             sock.sendall(b"\x05\xff")
             return None
         sock.sendall(b"\x05\x02")
-        sub_ver, ulen = recv_exact(sock, 2)
+        sub_ver, ulen = protocol.recv_exact(sock, 2)
         if sub_ver != 0x01:
             return None
-        uname = recv_exact(sock, ulen).decode("utf-8", errors="replace")
-        plen = recv_exact(sock, 1)[0]
-        tenant = recv_exact(sock, plen).decode("utf-8", errors="replace")
+        uname = protocol.recv_exact(sock, ulen).decode("utf-8", errors="replace")
+        plen = protocol.recv_exact(sock, 1)[0]
+        tenant = protocol.recv_exact(sock, plen).decode("utf-8", errors="replace")
     except (OSError, UnicodeDecodeError):
         return None
     ok = uname == USERNAME
@@ -337,21 +323,21 @@ def socks_auth(sock: socket.socket) -> str | None:
 
 
 def socks_parse_connect(sock: socket.socket) -> tuple[tuple[str, int] | None, int]:
-    """Parse a SOCKS5 CONNECT request. Return ``((host, port), 0x00)`` or ``(None, error_code)``."""
-    ver, cmd, _, atyp = recv_exact(sock, 4)
+    """Parse a SOCKS5 CONNECT request."""
+    ver, cmd, _, atyp = protocol.recv_exact(sock, 4)
     if ver != 0x05 or cmd != 0x01:
         return None, SOCKS_NOT_SUPPORTED
     match atyp:
         case 0x01:
-            addr = socket.inet_ntop(socket.AF_INET, recv_exact(sock, 4))
+            addr = socket.inet_ntop(socket.AF_INET, protocol.recv_exact(sock, 4))
         case 0x03:
-            dlen = recv_exact(sock, 1)[0]
-            addr = recv_exact(sock, dlen).decode("utf-8")
+            dlen = protocol.recv_exact(sock, 1)[0]
+            addr = protocol.recv_exact(sock, dlen).decode("utf-8")
         case 0x04:
-            addr = socket.inet_ntop(socket.AF_INET6, recv_exact(sock, 16))
+            addr = socket.inet_ntop(socket.AF_INET6, protocol.recv_exact(sock, 16))
         case _:
             return None, SOCKS_BAD_ATYP
-    port = struct.unpack("!H", recv_exact(sock, 2))[0]
+    port = struct.unpack("!H", protocol.recv_exact(sock, 2))[0]
     return (addr, port), SOCKS_OK
 
 
@@ -383,8 +369,8 @@ def make_socks_handler(reg: Registry):
             return
 
         host, port = target
-        set_keepalive(client_sock)
-        set_nodelay(client_sock)
+        protocol.set_keepalive(client_sock)
+        protocol.set_nodelay(client_sock)
 
         agent = registry_pick(reg, tenant)
         if agent is None:
@@ -409,11 +395,11 @@ def make_socks_handler(reg: Registry):
             def client_to_agent() -> None:
                 try:
                     while agent.alive:
-                        data = client_sock.recv(CHUNK)
+                        data = client_sock.recv(protocol.CHUNK)
                         if not data:
-                            h2_send_data(agent, st.sid, b"", end_stream=True)
+                            protocol.h2_send_data(agent, st.sid, b"", end_stream=True)
                             return
-                        if not h2_send_data(agent, st.sid, data):
+                        if not protocol.h2_send_data(agent, st.sid, data):
                             return
                 except OSError:
                     return
@@ -426,7 +412,7 @@ def make_socks_handler(reg: Registry):
                             return
                         data, flow_len = item
                         client_sock.sendall(data)
-                        h2_ack(agent, st.sid, flow_len)
+                        protocol.h2_ack(agent, st.sid, flow_len)
                 except OSError:
                     return
 
@@ -475,7 +461,7 @@ def main() -> None:
             with reg.lock:
                 live_agents = [a for lst in reg.agents.values() for a in lst]
             for a in live_agents:
-                h2_goaway(a)
+                protocol.h2_goaway(a)
             gevent.sleep(2)  # drain in-flight streams; `with` exit then kills the rest
 
 

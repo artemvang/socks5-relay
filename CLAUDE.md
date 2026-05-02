@@ -288,8 +288,46 @@ All knobs are module-level constants; no config file or env vars yet.
 
 ## Testing
 
-There is no automated test suite yet. The project relies on type checks, lints,
-and a manual smoke-test recipe.
+The project has a pytest suite under `tests/` that spawns relay + agent
+in-process on ephemeral ports and drives them via SOCKS5. It also has unit
+tests for the SOCKS5 parser and the `protocol.py` helpers.
+
+```bash
+.venv/bin/python -m pytest tests/ -v
+# 43 tests, ~10s on a laptop
+```
+
+Layout:
+
+- `tests/conftest.py` — shared fixtures.
+  - `certs_dir`: session-scoped, generates a CA + relay + agent cert into a
+    tmpdir (calls `openssl` directly; no shell script needed).
+  - `echo_server`: starts a minimal TCP echo server on an ephemeral port for
+    e2e tests to bounce bytes off.
+  - `relay_agent`: overrides cert paths and host/port on the `relay` and
+    `agent` modules, spawns relay listeners + agent supervisors in-process,
+    waits for at least one slot to register, yields a dict with keys
+    `socks_port`, `tenant`, and `registry`. Tears down with GOAWAY + drain on
+    exit.
+- `tests/test_protocol.py` — unit tests for `recv_exact`, `authority_for`,
+  `parse_authority`, `set_keepalive`, `set_nodelay`.
+- `tests/test_socks.py` — unit tests for `socks_auth` and `socks_parse_connect`
+  driven through `socket.socketpair()`. Verifies replies sent back to the
+  client (`0x05 0x02 0x01 0x00` etc.).
+- `tests/test_e2e.py` — full SOCKS5 → relay → agent → echo round-trips.
+  Covers happy path, large transfer (1 MiB through h2 flow control),
+  20 concurrent streams, unknown tenant, unreachable target, half-close,
+  bad username, garbage greetings.
+- `tests/test_goaway.py` — GOAWAY frame coverage. Unit tests use hyperframe to
+  decode the wire bytes and assert error codes (`NO_ERROR`, `PROTOCOL_ERROR`).
+  Integration tests use the fixture's exposed `registry` to send GOAWAY in
+  both directions (agent → relay and relay → agent), verifying deregistration
+  by object identity (count is fooled by the supervisor's quick reconnect),
+  reconnection with fresh `AgentConn` objects, and isolation (GOAWAY on one
+  slot doesn't trip others).
+
+The suite is self-contained: no real ports above 1024 stay bound, no certs on
+disk outside the tmpdir, no test relies on Internet.
 
 ### Static checks
 
@@ -382,19 +420,24 @@ kill -INT "$RELAY_PID"
 # expected on agent: "slot=N reader exit: ..." then reconnect attempts
 ```
 
-### Adding real tests
+### Extending the test suite
 
-The natural shape is a pytest fixture that:
+When adding tests, follow the existing fixture structure:
 
-1. Generates test certs into a tmpdir.
-2. Patches the cert path constants on `relay`/`agent` modules.
-3. Spawns relay + agent in the same process on ephemeral ports (override
-   `RELAY_PORT` and the listen ports in `relay.main`).
-4. Runs `socks` Python clients against `localhost:<socks_port>`.
+- For SOCKS5 / parser tests: drive `socks_auth` and `socks_parse_connect` over
+  a `socket.socketpair()` (see `tests/test_socks.py` for the pattern). Keep
+  the client side of the pair open while the relay code sends back replies —
+  closing it early on macOS triggers `BrokenPipeError` inside the helper.
+- For e2e: depend on the `relay_agent` and `echo_server` fixtures and use the
+  `_socks5_open` helper in `tests/test_e2e.py`.
+- Tests that need different cert/tenant material can build their own with the
+  `_gen_certs` helper in `conftest.py`.
+- Module-level constants on `relay`/`agent` are typed (`str`, `int`, `float`)
+  so tests can rebind them without `Literal[...]` type errors.
 
-`pytest-gevent` exists and is the simplest way to get a gevent-friendly event
-loop, but isn't strictly required — you can `monkey.patch_all()` in `conftest.py`
-and use plain pytest.
+`pytest-gevent` is **not** required — `conftest.py` calls `monkey.patch_all()`
+at the top, which is enough to make stdlib I/O cooperative for the rest of the
+test process.
 
 ## Known limitations
 

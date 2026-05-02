@@ -29,33 +29,21 @@ from h2.errors import ErrorCodes
 from h2.exceptions import H2Error, ProtocolError
 from h2.settings import SettingCodes
 
-from protocol import (
-    ALPN_PROTOCOLS,
-    CHUNK,
-    CONN_WINDOW_BUMP,
-    INITIAL_WINDOW,
-    h2_ack,
-    h2_flush,
-    h2_goaway,
-    h2_send_data,
-    parse_authority,
-    pinger_loop,
-    set_keepalive,
-    set_nodelay,
-)
+import protocol
 
-RELAY_HOST = "localhost"
-RELAY_PORT = 5556
-CONNECT_TIMEOUT = 30.0
-POOL_SIZE = 8
-MAX_BACKOFF = 30.0
+
+RELAY_HOST: str = "localhost"
+RELAY_PORT: int = 5556
+CONNECT_TIMEOUT: float = 30.0
+POOL_SIZE: int = 8
+MAX_BACKOFF: float = 30.0
 
 # mTLS material. Agent presents agent-<tenant>.{crt,key}; verifies relay cert
 # against ca.crt. Tenant id = agent cert subject CN.
-AGENT_CERT = "certs/agent-1234.crt"
-AGENT_KEY = "certs/agent-1234.key"
-RELAY_CA = "certs/ca.crt"
-RELAY_SNI = "relay"
+AGENT_CERT: str = "certs/agent-1234.crt"
+AGENT_KEY: str = "certs/agent-1234.key"
+RELAY_CA: str = "certs/ca.crt"
+RELAY_SNI: str = "relay"
 
 LOG = logging.getLogger("agent")
 
@@ -93,7 +81,7 @@ def make_client_ssl_context() -> ssl.SSLContext:
     """Build the mTLS client context used for outbound agent → relay connections."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.set_alpn_protocols(ALPN_PROTOCOLS)
+    ctx.set_alpn_protocols(protocol.ALPN_PROTOCOLS)
     ctx.load_cert_chain(certfile=AGENT_CERT, keyfile=AGENT_KEY)
     ctx.load_verify_locations(cafile=RELAY_CA)
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -111,7 +99,7 @@ def send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> N
             return
         with contextlib.suppress(H2Error):
             conn.h2.send_headers(sid, [(":status", status)], end_stream=end_stream)
-            h2_flush(conn)
+            protocol.h2_flush(conn)
 
 
 def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
@@ -121,7 +109,7 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
         return
 
     try:
-        host, port = parse_authority(authority)
+        host, port = protocol.parse_authority(authority)
     except (ValueError, IndexError):
         send_status(conn, st.sid, "400")
         return
@@ -135,15 +123,15 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
         return
 
     remote.settimeout(None)
-    set_keepalive(remote)
-    set_nodelay(remote)
+    protocol.set_keepalive(remote)
+    protocol.set_nodelay(remote)
 
     try:
         with conn.write_lock:
             if not conn.alive:
                 return
             conn.h2.send_headers(st.sid, [(":status", "200")])
-            h2_flush(conn)
+            protocol.h2_flush(conn)
 
         def stream_to_remote() -> None:
             try:
@@ -155,18 +143,18 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
                         return
                     data, flow_len = item
                     remote.sendall(data)
-                    h2_ack(conn, st.sid, flow_len)
+                    protocol.h2_ack(conn, st.sid, flow_len)
             except OSError:
                 return
 
         def remote_to_stream() -> None:
             try:
                 while conn.alive:
-                    data = remote.recv(CHUNK)
+                    data = remote.recv(protocol.CHUNK)
                     if not data:
-                        h2_send_data(conn, st.sid, b"", end_stream=True)
+                        protocol.h2_send_data(conn, st.sid, b"", end_stream=True)
                         return
-                    if not h2_send_data(conn, st.sid, data):
+                    if not protocol.h2_send_data(conn, st.sid, data):
                         return
             except OSError:
                 return
@@ -181,7 +169,7 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
                 if conn.alive and st.sid in conn.streams:
                     with contextlib.suppress(H2Error):
                         conn.h2.reset_stream(st.sid)
-                        h2_flush(conn)
+                        protocol.h2_flush(conn)
     finally:
         remote.close()
 
@@ -241,12 +229,12 @@ def reader_loop(conn: Conn) -> None:
                 break
             with conn.write_lock:
                 events = conn.h2.receive_data(data)
-                h2_flush(conn)
+                protocol.h2_flush(conn)
             for ev in events:
                 _dispatch(conn, ev)
     except ProtocolError as e:
         LOG.info("slot=%d reader protocol error: %s", conn.slot_id, e)
-        h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
+        protocol.h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
     except (OSError, H2Error) as e:
         LOG.info("slot=%d reader exit: %s", conn.slot_id, e)
 
@@ -267,8 +255,8 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         sock.close()
         raise RuntimeError(f"alpn != h2: {sock.selected_alpn_protocol()!r}")
 
-    set_keepalive(sock)
-    set_nodelay(sock)
+    protocol.set_keepalive(sock)
+    protocol.set_nodelay(sock)
     flow_event = gevent.event.Event()
     flow_event.set()
     conn = Conn(
@@ -286,17 +274,17 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         # (RFC 8441); INITIAL_WINDOW_SIZE bumps per-stream recv window.
         conn.h2.update_settings(
             {
-                SettingCodes.INITIAL_WINDOW_SIZE: INITIAL_WINDOW,
+                SettingCodes.INITIAL_WINDOW_SIZE: protocol.INITIAL_WINDOW,
                 SettingCodes.ENABLE_CONNECT_PROTOCOL: 1,
             }
         )
-        conn.h2.increment_flow_control_window(CONN_WINDOW_BUMP)
-        h2_flush(conn)
+        conn.h2.increment_flow_control_window(protocol.CONN_WINDOW_BUMP)
+        protocol.h2_flush(conn)
 
     LOG.info("slot=%d connected (TLS %s)", slot_id, sock.version())
 
     LIVE_CONNS[slot_id] = conn
-    pinger = gevent.spawn(pinger_loop, conn, f"slot={slot_id}")
+    pinger = gevent.spawn(protocol.pinger_loop, conn, f"slot={slot_id}")
     try:
         reader_loop(conn)
     finally:
@@ -358,9 +346,8 @@ def main() -> None:
         LOG.info("graceful shutdown: GOAWAY all slots, drain, exit")
         stop.set()
         for conn in list(LIVE_CONNS.values()):
-            h2_goaway(conn)
-        gevent.sleep(2)  # drain in-flight streams
-        gevent.joinall(supervisors, timeout=1)
+            protocol.h2_goaway(conn)
+        gevent.joinall(supervisors, timeout=10)
 
 
 if __name__ == "__main__":

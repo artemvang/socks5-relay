@@ -8,3 +8,8 @@ dependencies = [
     "gevent>=26.4.0",
     "h2>=4.3.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+]

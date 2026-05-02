@@ -2,31 +2,37 @@ from gevent import monkey
 
 monkey.patch_all()
 
-import typing as t
 import contextlib
+import dataclasses as dt
 import logging
 import random
 import socket
 import ssl
-import struct
-import dataclasses as dt
 
 import gevent
 import gevent.event
 import gevent.lock
 import gevent.queue
+from h2.config import H2Configuration
+from h2.connection import H2Connection
+from h2.events import (
+    ConnectionTerminated,
+    DataReceived,
+    RequestReceived,
+    StreamEnded,
+    StreamReset,
+    WindowUpdated,
+)
+from h2.exceptions import H2Error
+from h2.settings import SettingCodes
 
 from protocol import (
-    EOF,
-    WINDOW_UPDATE_STRUCT,
-    FrameType,
-    Window,
-    read_frame,
+    ALPN_PROTOCOLS,
+    h2_ack,
+    h2_flush,
+    h2_send_data,
+    parse_authority,
     set_keepalive,
-    window_add,
-    window_record,
-    window_take,
-    write_frame,
 )
 
 RELAY_HOST = "localhost"
@@ -34,39 +40,38 @@ RELAY_PORT = 5556
 CONNECT_TIMEOUT = 30.0
 POOL_SIZE = 8
 MAX_BACKOFF = 30.0
+CHUNK = 4096
+INITIAL_WINDOW = 1 << 20
+CONN_WINDOW_BUMP = 16 << 20
 
 # mTLS material. Agent presents agent-<tenant>.{crt,key}; verifies relay cert
-# against ca.crt. Tenant id = agent cert subject CN, so make sure both sides
-# agree.
+# against ca.crt. Tenant id = agent cert subject CN.
 AGENT_CERT = "certs/agent-1234.crt"
 AGENT_KEY = "certs/agent-1234.key"
 RELAY_CA = "certs/ca.crt"
-RELAY_SNI = "relay"  # server name on relay's cert; checked against SAN
+RELAY_SNI = "relay"
 
 LOG = logging.getLogger("agent")
 
 
 # ── data classes ───────────────────────────────────────────────────────────────
-# Pure data containers — no business logic. All behaviour lives in functions below.
 
 
 @dt.dataclass(slots=True)
-class Session:
+class Stream:
     sid: int
-    relay_sock: socket.socket
-    write_lock: gevent.lock.RLock  # shared with owning Connection
-    queue: gevent.queue.Queue = dt.field(default_factory=gevent.queue.Queue)
-    buf: bytearray = dt.field(default_factory=bytearray)
-    eof: bool = False
-    window: Window = dt.field(default_factory=Window)
+    inbox: gevent.queue.Queue = dt.field(default_factory=gevent.queue.Queue)
 
 
 @dt.dataclass
-class Connection:
+class Conn:
     slot_id: int
-    sock: socket.socket
+    sock: ssl.SSLSocket
+    h2: H2Connection
     write_lock: gevent.lock.RLock = dt.field(default_factory=gevent.lock.RLock)
-    sessions: dict[int, tuple[Session, gevent.Greenlet]] = dt.field(default_factory=dict)
+    flow_event: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
+    streams: dict[int, tuple[Stream, gevent.Greenlet]] = dt.field(default_factory=dict)
+    alive: bool = True
 
 
 # ── TLS ────────────────────────────────────────────────────────────────────────
@@ -75,6 +80,7 @@ class Connection:
 def make_client_ssl_context() -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols(ALPN_PROTOCOLS)
     ctx.load_cert_chain(certfile=AGENT_CERT, keyfile=AGENT_KEY)
     ctx.load_verify_locations(cafile=RELAY_CA)
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -82,173 +88,137 @@ def make_client_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-# ── session read buffer (SOCKS5 parse + bulk pump share the same queue) ────────
+# ── stream handler (per CONNECT request) ───────────────────────────────────────
 
 
-def _session_pull(sess: Session) -> bool:
-    if sess.eof:
-        return False
-    chunk = sess.queue.get()
-    if chunk is None:
-        sess.eof = True
-        return False
-    sess.buf.extend(chunk)
-    return True
+def _send_status(conn: Conn, sid: int, status: str, end_stream: bool = True) -> None:
+    with conn.write_lock:
+        if not conn.alive:
+            return
+        with contextlib.suppress(H2Error):
+            conn.h2.send_headers(sid, [(":status", status)], end_stream=end_stream)
+            h2_flush(conn)
 
 
-def session_read_exact(sess: Session, n: int) -> bytes:
-    while len(sess.buf) < n:
-        if not _session_pull(sess):
-            raise ConnectionError(f"session EOF; wanted {n}, have {len(sess.buf)}")
-    out = bytes(sess.buf[:n])
-    del sess.buf[:n]
-    return out
-
-
-def session_read_some(sess: Session, max_bytes: int = 4096) -> bytes:
-    if not sess.buf and not _session_pull(sess):
-        return b""
-    n = min(max_bytes, len(sess.buf))
-    out = bytes(sess.buf[:n])
-    del sess.buf[:n]
-    return out
-
-
-# ── connection operations ──────────────────────────────────────────────────────
-
-
-@contextlib.contextmanager
-def connection_new(
-    slot_id: int, sock: socket.socket
-) -> t.Generator[Connection, None, None]:
-    conn = Connection(slot_id=slot_id, sock=sock)
-    try:
-        yield conn
-    finally:
-        pending = list(conn.sessions.values())
-        for sess, g in pending:
-            sess.queue.put(EOF)
-            g.kill(block=False)
-        gevent.joinall([g for _, g in pending], timeout=5)
-
-
-def connection_acquire_session(conn: Connection, sid: int) -> Session:
-    """Return existing session for sid, or spawn a new one."""
-    entry = conn.sessions.get(sid)
-    if entry is not None:
-        return entry[0]
-    sess = Session(sid=sid, relay_sock=conn.sock, write_lock=conn.write_lock)
-    g = gevent.spawn(session_handler, sess)
-    g.link(lambda _gl, s=sid: conn.sessions.pop(s, None))
-    conn.sessions[sid] = (sess, g)
-    return sess
-
-
-def connection_close_session(conn: Connection, sid: int) -> None:
-    entry = conn.sessions.pop(sid, None)
-    if entry is not None:
-        entry[0].queue.put(EOF)
-
-
-# ── SOCKS5 parsing ─────────────────────────────────────────────────────────────
-
-
-def socks_reply(code: int) -> bytes:
-    return struct.pack("!BBBBIH", 0x05, code, 0x00, 0x01, 0, 0)
-
-
-def parse_connect(sess: Session) -> tuple[tuple[str, int] | None, int]:
-    ver, cmd, _, atyp = session_read_exact(sess, 4)
-    if ver != 0x05 or cmd != 0x01:
-        return None, 0x07
-
-    if atyp == 0x01:
-        addr = socket.inet_ntop(socket.AF_INET, session_read_exact(sess, 4))
-    elif atyp == 0x03:
-        dlen = session_read_exact(sess, 1)[0]
-        addr = session_read_exact(sess, dlen).decode("utf-8")
-    elif atyp == 0x04:
-        addr = socket.inet_ntop(socket.AF_INET6, session_read_exact(sess, 16))
-    else:
-        return None, 0x08
-
-    port = struct.unpack("!H", session_read_exact(sess, 2))[0]
-    return (addr, port), 0x00
-
-
-# ── session handler ────────────────────────────────────────────────────────────
-
-
-def session_handler(sess: Session) -> None:
-    try:
-        target, status = parse_connect(sess)
-    except ConnectionError:
+def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
+    if method != "CONNECT" or not authority:
+        _send_status(conn, st.sid, "400")
         return
 
-    if target is None:
-        with contextlib.suppress(OSError, ssl.SSLError):
-            write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(status))
+    try:
+        host, port = parse_authority(authority)
+    except (ValueError, IndexError):
+        _send_status(conn, st.sid, "400")
         return
 
-    addr, port = target
-    LOG.info("sid=%d CONNECT %s:%d", sess.sid, addr, port)
-
+    LOG.info("sid=%d CONNECT %s:%d", st.sid, host, port)
     try:
-        remote = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
+        remote = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
     except (OSError, socket.timeout) as e:
-        LOG.info("sid=%d connect failed: %s", sess.sid, e)
-        with contextlib.suppress(OSError, ssl.SSLError):
-            write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(0x05))
+        LOG.info("sid=%d connect failed: %s", st.sid, e)
+        _send_status(conn, st.sid, "502")
         return
 
     remote.settimeout(None)
     set_keepalive(remote)
 
     try:
-        write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, socks_reply(0x00))
+        with conn.write_lock:
+            if not conn.alive:
+                return
+            conn.h2.send_headers(st.sid, [(":status", "200")])
+            h2_flush(conn)
 
-        def session_to_remote() -> None:
+        def stream_to_remote() -> None:
             try:
-                while True:
-                    data = session_read_some(sess, 4096)
-                    if not data:
+                while conn.alive:
+                    item = st.inbox.get()
+                    if item is None:
+                        with contextlib.suppress(OSError):
+                            remote.shutdown(socket.SHUT_WR)
                         return
+                    data, flow_len = item
                     remote.sendall(data)
-                    inc = window_record(sess.window, len(data))
-                    if inc:
-                        write_frame(
-                            sess.relay_sock,
-                            sess.write_lock,
-                            sess.sid,
-                            FrameType.WINDOW_UPDATE,
-                            WINDOW_UPDATE_STRUCT.pack(inc),
-                        )
+                    h2_ack(conn, st.sid, flow_len)
             except (OSError, ssl.SSLError):
                 return
 
-        def remote_to_session() -> None:
+        def remote_to_stream() -> None:
             try:
-                while True:
-                    data = remote.recv(4096)
+                while conn.alive:
+                    data = remote.recv(CHUNK)
                     if not data:
+                        h2_send_data(conn, st.sid, b"", end_stream=True)
                         return
-                    window_take(sess.window, len(data))
-                    write_frame(
-                        sess.relay_sock, sess.write_lock, sess.sid, FrameType.DATA, data
-                    )
+                    if not h2_send_data(conn, st.sid, data):
+                        return
             except (OSError, ssl.SSLError):
                 return
 
-        g1 = gevent.spawn(session_to_remote)
-        g2 = gevent.spawn(remote_to_session)
+        g1 = gevent.spawn(stream_to_remote)
+        g2 = gevent.spawn(remote_to_stream)
         try:
             gevent.wait([g1, g2], count=1)
         finally:
             gevent.killall([g1, g2], block=True)
-            with contextlib.suppress(OSError, ssl.SSLError):
-                write_frame(sess.relay_sock, sess.write_lock, sess.sid, FrameType.CLOSE)
+            with conn.write_lock:
+                if conn.alive and st.sid in conn.streams:
+                    with contextlib.suppress(H2Error):
+                        conn.h2.reset_stream(st.sid)
+                        h2_flush(conn)
     finally:
         remote.close()
+
+
+# ── reader loop ────────────────────────────────────────────────────────────────
+
+
+def _dispatch(conn: Conn, ev: object) -> None:
+    if isinstance(ev, RequestReceived):
+        sid = ev.stream_id
+        method = ""
+        authority = ""
+        for k, v in ev.headers:
+            if k == ":method":
+                method = v
+            elif k == ":authority":
+                authority = v
+        st = Stream(sid=sid)
+        g = gevent.spawn(stream_handler, conn, st, method, authority)
+        g.link(lambda _gl, s=sid: conn.streams.pop(s, None))
+        conn.streams[sid] = (st, g)
+    elif isinstance(ev, DataReceived):
+        entry = conn.streams.get(ev.stream_id)
+        if entry is not None:
+            entry[0].inbox.put((ev.data, ev.flow_controlled_length))
+    elif isinstance(ev, StreamEnded):
+        entry = conn.streams.get(ev.stream_id)
+        if entry is not None:
+            entry[0].inbox.put(None)
+    elif isinstance(ev, StreamReset):
+        entry = conn.streams.pop(ev.stream_id, None)
+        if entry is not None:
+            entry[0].inbox.put(None)
+            entry[1].kill(block=False)
+    elif isinstance(ev, WindowUpdated):
+        conn.flow_event.set()
+    elif isinstance(ev, ConnectionTerminated):
+        conn.alive = False
+
+
+def reader_loop(conn: Conn) -> None:
+    try:
+        while True:
+            data = conn.sock.recv(65536)
+            if not data:
+                break
+            with conn.write_lock:
+                events = conn.h2.receive_data(data)
+                h2_flush(conn)
+            for ev in events:
+                _dispatch(conn, ev)
+    except (OSError, ssl.SSLError, H2Error) as e:
+        LOG.info("slot=%d reader exit: %s", conn.slot_id, e)
 
 
 # ── connection lifecycle ───────────────────────────────────────────────────────
@@ -262,32 +232,58 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         raw.close()
         raise
 
-    with sock, connection_new(slot_id, sock) as conn:
-        set_keepalive(sock)
-        LOG.info("slot=%d connected (TLS %s)", slot_id, sock.version())
+    if sock.selected_alpn_protocol() != "h2":
+        sock.close()
+        raise RuntimeError(f"alpn != h2: {sock.selected_alpn_protocol()!r}")
 
-        while True:
-            sid, ftype, payload = read_frame(sock)
-            if ftype == FrameType.DATA:
-                sess = connection_acquire_session(conn, sid)
-                sess.queue.put(payload)
-            elif ftype == FrameType.CLOSE:
-                connection_close_session(conn, sid)
-            elif ftype == FrameType.WINDOW_UPDATE:
-                entry = conn.sessions.get(sid)
-                if entry is not None and len(payload) == WINDOW_UPDATE_STRUCT.size:
-                    (inc,) = WINDOW_UPDATE_STRUCT.unpack(payload)
-                    window_add(entry[0].window, inc)
+    set_keepalive(sock)
+    h2_conn = H2Connection(
+        config=H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    flow_event = gevent.event.Event()
+    flow_event.set()
+    conn = Conn(slot_id=slot_id, sock=sock, h2=h2_conn, flow_event=flow_event)
+
+    with conn.write_lock:
+        conn.h2.initiate_connection()
+        # ENABLE_CONNECT_PROTOCOL=1 lets the relay use extended CONNECT
+        # (RFC 8441); INITIAL_WINDOW_SIZE bumps per-stream recv window.
+        conn.h2.update_settings(
+            {
+                SettingCodes.INITIAL_WINDOW_SIZE: INITIAL_WINDOW,
+                SettingCodes.ENABLE_CONNECT_PROTOCOL: 1,
+            }
+        )
+        conn.h2.increment_flow_control_window(CONN_WINDOW_BUMP)
+        h2_flush(conn)
+
+    LOG.info("slot=%d connected (TLS %s)", slot_id, sock.version())
+
+    try:
+        reader_loop(conn)
+    finally:
+        conn.alive = False
+        conn.flow_event.set()
+        pending = list(conn.streams.values())
+        for st, g in pending:
+            st.inbox.put(None)
+            g.kill(block=False)
+        gevent.joinall([g for _, g in pending], timeout=5)
+        conn.streams.clear()
+        with contextlib.suppress(OSError):
+            sock.close()
 
 
-def slot_supervisor(slot_id: int, ctx: ssl.SSLContext, stop: gevent.event.Event) -> None:
+def slot_supervisor(
+    slot_id: int, ctx: ssl.SSLContext, stop: gevent.event.Event
+) -> None:
     backoff = 1.0
 
     while not stop.is_set():
         try:
             run_one_connection(slot_id, ctx)
             backoff = 1.0
-        except (OSError, ssl.SSLError, RuntimeError) as e:
+        except (OSError, ssl.SSLError, RuntimeError, H2Error) as e:
             sleep_s = backoff * random.uniform(0.5, 1.5)
             LOG.info("slot=%d %s; reconnecting in %.1fs", slot_id, e, sleep_s)
             if stop.wait(timeout=sleep_s):

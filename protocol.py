@@ -1,35 +1,17 @@
-"""Wire protocol shared by relay and agent.
+"""Shared helpers used by relay and agent.
 
 Caller MUST run ``gevent.monkey.patch_all()`` before importing this module —
 otherwise ``socket`` here binds to the unpatched stdlib and blocks the hub.
 """
 
 import contextlib
-import dataclasses as dt
-import enum
 import socket
-import struct
+import typing as t
 
-import gevent.event
-import gevent.lock
+from h2.exceptions import H2Error
 
-# Frame: sid uint32 | type uint8 | length uint16 | payload
-# uint16 length caps payload at 64 KiB - 1; data is read in 4 KiB chunks anyway.
-FRAME_HEADER = struct.Struct("!IBH")
-MAX_FRAME_PAYLOAD = 0xFFFF
-
-# Per-session flow control. WINDOW_UPDATE payload = uint32 increment.
-WINDOW_UPDATE_STRUCT = struct.Struct("!I")
-WINDOW_INITIAL = 256 * 1024
-WINDOW_THRESHOLD = WINDOW_INITIAL // 2
-
-EOF = None
-
-
-class FrameType(enum.IntEnum):
-    DATA = 0x01
-    CLOSE = 0x02
-    WINDOW_UPDATE = 0x03
+# ALPN advertised by both sides on the agent ↔ relay TLS connection.
+ALPN_PROTOCOLS = ["h2"]
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -44,24 +26,6 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def read_frame(sock: socket.socket) -> tuple[int, int, bytes]:
-    sid, ftype, length = FRAME_HEADER.unpack(recv_exact(sock, FRAME_HEADER.size))
-    payload = recv_exact(sock, length) if length else b""
-    return sid, ftype, payload
-
-
-def write_frame(
-    sock: socket.socket,
-    lock: gevent.lock.RLock,
-    sid: int,
-    ftype: FrameType,
-    payload: bytes = b"",
-) -> None:
-    header = FRAME_HEADER.pack(sid, ftype, len(payload))
-    with lock:
-        sock.sendall(header + payload)
-
-
 def set_keepalive(sock: socket.socket) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     with contextlib.suppress(OSError, AttributeError):
@@ -69,35 +33,76 @@ def set_keepalive(sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
 
 
-# ── per-session flow-control window ────────────────────────────────────────────
+def authority_for(host: str, port: int) -> str:
+    """Format host:port for HTTP/2 :authority. Brackets IPv6 literals."""
+    if ":" in host:
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
 
 
-@dt.dataclass(slots=True)
-class Window:
-    send_credit: int = WINDOW_INITIAL
-    send_event: gevent.event.Event = dt.field(default_factory=gevent.event.Event)
-    recv_consumed: int = 0
-
-    def __post_init__(self) -> None:
-        self.send_event.set()
+def parse_authority(s: str) -> tuple[str, int]:
+    if s.startswith("["):
+        end = s.index("]")
+        return s[1:end], int(s[end + 2 :])
+    host, _, port = s.rpartition(":")
+    return host, int(port)
 
 
-def window_take(w: Window, n: int) -> None:
-    while w.send_credit < n:
-        w.send_event.clear()
-        w.send_event.wait()
-    w.send_credit -= n
+# ── HTTP/2 IO helpers ──────────────────────────────────────────────────────────
+# Both sides share this pattern: a single H2Connection, a write lock that
+# serializes any state mutation + sock.sendall, and a connection-wide event
+# pulsed on WindowUpdated to wake stalled writers.
+#
+# `conn` here is a duck-typed object exposing: h2 (H2Connection), sock,
+# write_lock (RLock), flow_event (Event), alive (bool), streams (dict keyed by
+# stream id). Both relay's AgentConn and agent's Conn satisfy this.
 
 
-def window_add(w: Window, n: int) -> None:
-    w.send_credit += n
-    w.send_event.set()
+def h2_flush(conn: t.Any) -> None:
+    """Send any pending H2 bytes. MUST hold conn.write_lock."""
+    out = conn.h2.data_to_send()
+    if out:
+        conn.sock.sendall(out)
 
 
-def window_record(w: Window, n: int) -> int:
-    w.recv_consumed += n
-    if w.recv_consumed >= WINDOW_THRESHOLD:
-        inc = w.recv_consumed
-        w.recv_consumed = 0
-        return inc
-    return 0
+def h2_send_data(conn: t.Any, sid: int, data: bytes, end_stream: bool = False) -> bool:
+    """Push bytes to a stream, blocking on flow control. Returns False if stream is gone."""
+    pos = 0
+    n = len(data)
+    while pos < n and conn.alive:
+        with conn.write_lock:
+            if sid not in conn.streams:
+                return False
+            window = conn.h2.local_flow_control_window(sid)
+            if window > 0:
+                max_frame = conn.h2.max_outbound_frame_size
+                chunk = min(n - pos, window, max_frame)
+                final = end_stream and (pos + chunk == n)
+                conn.h2.send_data(sid, data[pos : pos + chunk], end_stream=final)
+                h2_flush(conn)
+                pos += chunk
+                continue
+        # window is 0; clear-then-recheck-then-wait, woken by reader on WINDOW_UPDATE.
+        conn.flow_event.clear()
+        if conn.h2.local_flow_control_window(sid) > 0:
+            continue
+        conn.flow_event.wait()
+    if end_stream and n == 0 and conn.alive:
+        with conn.write_lock:
+            if sid in conn.streams:
+                with contextlib.suppress(H2Error):
+                    conn.h2.end_stream(sid)
+                    h2_flush(conn)
+    return conn.alive
+
+
+def h2_ack(conn: t.Any, sid: int, flow_length: int) -> None:
+    """Ack consumed bytes back to peer (sends WINDOW_UPDATE if needed)."""
+    if flow_length <= 0:
+        return
+    with conn.write_lock:
+        if not conn.alive:
+            return
+        with contextlib.suppress(H2Error):
+            conn.h2.acknowledge_received_data(flow_length, sid)
+            h2_flush(conn)

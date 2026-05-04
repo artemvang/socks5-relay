@@ -7,7 +7,6 @@ import dataclasses as dt
 import logging
 import socket
 import ssl
-import struct
 import typing as t
 
 import gevent
@@ -33,19 +32,13 @@ from h2.exceptions import H2Error, ProtocolError
 from h2.settings import SettingCodes
 
 import protocol
-
-USERNAME: str = "admin"
+import socks5
 
 # mTLS material. Relay presents relay.{crt,key}; verifies agent client certs
 # against ca.crt; tenant id = agent cert subject CN.
 RELAY_CERT: str = "certs/relay.crt"
 RELAY_KEY: str = "certs/relay.key"
 AGENT_CA: str = "certs/ca.crt"
-
-SOCKS_OK = 0x00
-SOCKS_FAIL = 0x05
-SOCKS_NOT_SUPPORTED = 0x07
-SOCKS_BAD_ATYP = 0x08
 
 LOG = logging.getLogger("relay")
 
@@ -196,10 +189,16 @@ def reader_loop(conn: AgentConn) -> None:
             for ev in events:
                 _dispatch(conn, ev)
     except ProtocolError as e:
-        LOG.info("reader protocol error tenant=%r: %s", conn.tenant, e)
+        LOG.info(
+            "event=reader_proto_error tenant=%s err=%r",
+            protocol.tenant_label(conn.tenant), e,
+        )
         protocol.h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
     except (OSError, H2Error) as e:
-        LOG.info("reader exit tenant=%r: %s", conn.tenant, e)
+        LOG.info(
+            "event=reader_exit tenant=%s err=%r",
+            protocol.tenant_label(conn.tenant), e,
+        )
 
 
 # ── registry ───────────────────────────────────────────────────────────────────
@@ -235,199 +234,140 @@ def registry_pick(reg: Registry, tenant: str) -> AgentConn | None:
         live = [a for a in reg.agents.get(tenant, ()) if a.alive]
         if not live:
             return None
-        cursor = reg.rr_cursor.get(tenant, 0) % len(live)
-        reg.rr_cursor[tenant] = (cursor + 1) % len(live)
-        return live[cursor]
+        cursor = reg.rr_cursor.get(tenant, 0)
+        reg.rr_cursor[tenant] = cursor + 1
+        return live[cursor % len(live)]
 
 
 # ── agent connection handler ───────────────────────────────────────────────────
 
 
-def make_agent_handler(reg: Registry):
-    """Build the StreamServer handler for inbound agent TLS connections on :5556."""
+def handle_agent(reg: Registry, sock: socket.socket, addr: tuple[str, int]) -> None:
+    """StreamServer handler for inbound agent TLS connections on :5556."""
+    if not isinstance(sock, ssl.SSLSocket):
+        return
+    if sock.selected_alpn_protocol() != "h2":
+        LOG.warning("event=reject_alpn peer=%s:%d", addr[0], addr[1])
+        return
+    tenant = peer_cert_cn(sock)
+    if not tenant:
+        LOG.warning("event=reject_no_cn peer=%s:%d", addr[0], addr[1])
+        return
 
-    def handle(sock: socket.socket, addr: tuple[str, int]) -> None:
-        if not isinstance(sock, ssl.SSLSocket):
-            return
-        if sock.selected_alpn_protocol() != "h2":
-            LOG.warning("agent %s: ALPN != h2; rejecting", addr)
-            return
-        tenant = peer_cert_cn(sock)
-        if not tenant:
-            LOG.warning("agent %s: no peer cert CN; rejecting", addr)
-            return
+    protocol.set_keepalive(sock)
+    protocol.set_nodelay(sock)
+    flow_event = gevent.event.Event()
+    flow_event.set()
+    conn = AgentConn(
+        sock=sock,
+        h2=H2Connection(config=H2Configuration(client_side=True, header_encoding="utf-8")),
+        write_lock=gevent.lock.RLock(),
+        flow_event=flow_event,
+        tenant=tenant,
+    )
+    # h2 default for clients is push enabled; we never want push.
+    protocol.h2_init(conn, {SettingCodes.ENABLE_PUSH: 0})
 
-        protocol.set_keepalive(sock)
-        protocol.set_nodelay(sock)
-        flow_event = gevent.event.Event()
-        flow_event.set()
-        conn = AgentConn(
-            sock=sock,
-            h2=H2Connection(
-                config=H2Configuration(client_side=True, header_encoding="utf-8")
-            ),
-            write_lock=gevent.lock.RLock(),
-            flow_event=flow_event,
-            tenant=tenant,
-        )
-
-        with conn.write_lock:
-            conn.h2.initiate_connection()
-            conn.h2.update_settings(
-                {
-                    SettingCodes.INITIAL_WINDOW_SIZE: protocol.INITIAL_WINDOW,
-                    # h2 default for clients is 1; we never want push.
-                    SettingCodes.ENABLE_PUSH: 0,
-                }
-            )
-            conn.h2.increment_flow_control_window(protocol.CONN_WINDOW_BUMP)
-            protocol.h2_flush(conn)
-
-        LOG.info("agent connected tenant=%r from %s", tenant, addr)
-        pinger = gevent.spawn(protocol.pinger_loop, conn, f"tenant={tenant!r}")
-        try:
-            with registry_register(reg, conn):
-                reader_loop(conn)
-        finally:
-            pinger.kill(block=False)
-        LOG.info("agent disconnected tenant=%r", tenant)
-
-    return handle
-
-
-# ── SOCKS5 ─────────────────────────────────────────────────────────────────────
-
-
-def socks_auth(sock: socket.socket) -> str | None:
-    """Run the SOCKS5 user/pass subnegotiation. Return the password (tenant id) on success."""
+    label = protocol.tenant_label(tenant)
+    LOG.info(
+        "event=agent_connect tenant=%s peer=%s:%d tls=%s",
+        label, addr[0], addr[1], sock.version(),
+    )
+    pinger = gevent.spawn(protocol.pinger_loop, conn, f"tenant={label}")
     try:
-        ver, nmethods = protocol.recv_exact(sock, 2)
-        if ver != 0x05:
-            return None
-        methods = protocol.recv_exact(sock, nmethods)
-        if 0x02 not in methods:
-            sock.sendall(b"\x05\xff")
-            return None
-        sock.sendall(b"\x05\x02")
-        sub_ver, ulen = protocol.recv_exact(sock, 2)
-        if sub_ver != 0x01:
-            return None
-        uname = protocol.recv_exact(sock, ulen).decode("utf-8", errors="replace")
-        plen = protocol.recv_exact(sock, 1)[0]
-        tenant = protocol.recv_exact(sock, plen).decode("utf-8", errors="replace")
+        with registry_register(reg, conn):
+            reader_loop(conn)
+    finally:
+        pinger.kill(block=False)
+    LOG.info("event=agent_disconnect tenant=%s", label)
+
+
+# ── SOCKS5 client handler ──────────────────────────────────────────────────────
+
+
+def handle_socks(
+    reg: Registry, client_sock: socket.socket, _addr: tuple[str, int]
+) -> None:
+    """StreamServer handler for inbound SOCKS5 client connections on :5555."""
+    tenant = socks5.auth(client_sock)
+    if tenant is None:
+        return
+
+    try:
+        target, status = socks5.parse_connect(client_sock)
     except (OSError, UnicodeDecodeError):
-        return None
-    ok = uname == USERNAME
-    sock.sendall(b"\x01\x00" if ok else b"\x01\x01")
-    return tenant if ok else None
+        return
+    if target is None:
+        socks5.send_reply(client_sock, status)
+        return
 
+    host, port = target
+    protocol.set_keepalive(client_sock)
+    protocol.set_nodelay(client_sock)
 
-def socks_parse_connect(sock: socket.socket) -> tuple[tuple[str, int] | None, int]:
-    """Parse a SOCKS5 CONNECT request."""
-    ver, cmd, _, atyp = protocol.recv_exact(sock, 4)
-    if ver != 0x05 or cmd != 0x01:
-        return None, SOCKS_NOT_SUPPORTED
-    match atyp:
-        case 0x01:
-            addr = socket.inet_ntop(socket.AF_INET, protocol.recv_exact(sock, 4))
-        case 0x03:
-            dlen = protocol.recv_exact(sock, 1)[0]
-            addr = protocol.recv_exact(sock, dlen).decode("utf-8")
-        case 0x04:
-            addr = socket.inet_ntop(socket.AF_INET6, protocol.recv_exact(sock, 16))
-        case _:
-            return None, SOCKS_BAD_ATYP
-    port = struct.unpack("!H", protocol.recv_exact(sock, 2))[0]
-    return (addr, port), SOCKS_OK
+    label = protocol.tenant_label(tenant)
+    agent = registry_pick(reg, tenant)
+    if agent is None:
+        LOG.info("event=no_agent tenant=%s", label)
+        socks5.send_reply(client_sock, socks5.FAIL)
+        return
 
+    st = stream_open(agent, host, port)
+    if st is None:
+        socks5.send_reply(client_sock, socks5.FAIL)
+        return
 
-def socks_reply(code: int) -> bytes:
-    """Build a SOCKS5 CONNECT reply packet with bind addr/port zeroed out."""
-    return struct.pack("!BBBBIH", 0x05, code, 0x00, 0x01, 0, 0)
-
-
-def _send_socks_reply(sock: socket.socket, code: int) -> None:
-    """Best-effort send of a SOCKS5 reply; swallow errors when the client is gone."""
-    with contextlib.suppress(OSError):
-        sock.sendall(socks_reply(code))
-
-
-def make_socks_handler(reg: Registry):
-    """Build the StreamServer handler for inbound SOCKS5 client connections on :5555."""
-
-    def handle(client_sock: socket.socket, _addr: tuple[str, int]) -> None:
-        tenant = socks_auth(client_sock)
-        if tenant is None:
+    LOG.info(
+        "event=stream_open sid=%d tenant=%s target=%s:%d",
+        st.sid, label, host, port,
+    )
+    try:
+        gevent.wait([st.response_event, agent.dead], count=1)
+        if st.response_status != 200:
+            socks5.send_reply(client_sock, socks5.FAIL)
             return
 
+        socks5.send_reply(client_sock, socks5.OK)
+        _pump_pair(agent, st, client_sock)
+        LOG.info("event=stream_close sid=%d", st.sid)
+    finally:
+        agent.streams.pop(st.sid, None)
+
+
+def _pump_pair(agent: AgentConn, st: Stream, client_sock: socket.socket) -> None:
+    """Bidirectional pump between SOCKS client socket and h2 stream."""
+
+    def client_to_agent() -> None:
         try:
-            target, status = socks_parse_connect(client_sock)
-        except (OSError, UnicodeDecodeError):
-            return
-        if target is None:
-            _send_socks_reply(client_sock, status)
-            return
-
-        host, port = target
-        protocol.set_keepalive(client_sock)
-        protocol.set_nodelay(client_sock)
-
-        agent = registry_pick(reg, tenant)
-        if agent is None:
-            LOG.info("no agent for tenant=%r", tenant)
-            _send_socks_reply(client_sock, SOCKS_FAIL)
+            while agent.alive:
+                data = client_sock.recv(protocol.CHUNK)
+                if not data:
+                    protocol.h2_send_data(agent, st.sid, b"", end_stream=True)
+                    return
+                if not protocol.h2_send_data(agent, st.sid, data):
+                    return
+        except OSError:
             return
 
-        st = stream_open(agent, host, port)
-        if st is None:
-            _send_socks_reply(client_sock, SOCKS_FAIL)
-            return
-
-        LOG.info("opened sid=%d tenant=%r %s:%d", st.sid, tenant, host, port)
+    def agent_to_client() -> None:
         try:
-            gevent.wait([st.response_event, agent.dead], count=1)
-            if st.response_status != 200:
-                _send_socks_reply(client_sock, SOCKS_FAIL)
-                return
-
-            _send_socks_reply(client_sock, SOCKS_OK)
-
-            def client_to_agent() -> None:
-                try:
-                    while agent.alive:
-                        data = client_sock.recv(protocol.CHUNK)
-                        if not data:
-                            protocol.h2_send_data(agent, st.sid, b"", end_stream=True)
-                            return
-                        if not protocol.h2_send_data(agent, st.sid, data):
-                            return
-                except OSError:
+            while agent.alive:
+                item = st.inbox.get()
+                if item is None:
                     return
+                data, flow_len = item
+                client_sock.sendall(data)
+                protocol.h2_ack(agent, st.sid, flow_len)
+        except OSError:
+            return
 
-            def agent_to_client() -> None:
-                try:
-                    while agent.alive:
-                        item = st.inbox.get()
-                        if item is None:
-                            return
-                        data, flow_len = item
-                        client_sock.sendall(data)
-                        protocol.h2_ack(agent, st.sid, flow_len)
-                except OSError:
-                    return
-
-            g1 = gevent.spawn(client_to_agent)
-            g2 = gevent.spawn(agent_to_client)
-            try:
-                gevent.wait([g1, g2, agent.dead], count=1)
-            finally:
-                gevent.killall([g1, g2], block=True)
-                stream_reset(agent, st.sid)
-                LOG.info("closed sid=%d", st.sid)
-        finally:
-            agent.streams.pop(st.sid, None)
-
-    return handle
+    g1 = gevent.spawn(client_to_agent)
+    g2 = gevent.spawn(agent_to_client)
+    try:
+        gevent.wait([g1, g2, agent.dead], count=1)
+    finally:
+        gevent.killall([g1, g2], block=True)
+        stream_reset(agent, st.sid)
 
 
 # ── main ───────────────────────────────────────────────────────────────────────
@@ -435,17 +375,20 @@ def make_socks_handler(reg: Registry):
 
 def main() -> None:
     """Bring up the SOCKS5 (:5555) and agent (:5556) listeners and run forever."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     reg = Registry()
     agent_ssl = make_server_ssl_context()
 
     socks_server = gevent.server.StreamServer(
-        ("0.0.0.0", 5555), make_socks_handler(reg)
+        ("0.0.0.0", 5555), lambda s, a: handle_socks(reg, s, a)
     )
     agent_server = gevent.server.StreamServer(
-        ("0.0.0.0", 5556), make_agent_handler(reg), ssl_context=agent_ssl
+        ("0.0.0.0", 5556), lambda s, a: handle_agent(reg, s, a), ssl_context=agent_ssl
     )
-    LOG.info("SOCKS on :5555 (plaintext), agent on :5556 (mTLS+H2)")
+    LOG.info("event=listen socks_port=%d agent_port=%d", 5555, 5556)
 
     with socks_server, agent_server:
         socks_server.start()
@@ -453,7 +396,7 @@ def main() -> None:
         try:
             gevent.wait()
         except KeyboardInterrupt:
-            LOG.info("graceful shutdown: stop accept, GOAWAY agents, drain")
+            LOG.info("event=shutdown reason=sigint")
             # Refuse new connections but keep existing handlers running so the
             # GOAWAY frame + in-flight streams can finish.
             socks_server.stop_accepting()

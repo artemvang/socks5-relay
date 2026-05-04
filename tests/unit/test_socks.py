@@ -4,13 +4,13 @@ import socket
 
 import pytest
 
-from relay import (
-    SOCKS_BAD_ATYP,
-    SOCKS_NOT_SUPPORTED,
-    SOCKS_OK,
-    socks_auth,
-    socks_parse_connect,
-    socks_reply,
+from socks5 import (
+    BAD_ATYP,
+    NOT_SUPPORTED,
+    OK,
+    auth as socks_auth,
+    parse_connect as socks_parse_connect,
+    reply as socks_reply,
 )
 
 
@@ -107,7 +107,7 @@ def _parse_with(payload: bytes):
 def test_parse_connect_ipv4():
     body = b"\x05\x01\x00\x01" + bytes([1, 2, 3, 4]) + (80).to_bytes(2, "big")
     target, status = _parse_with(body)
-    assert status == SOCKS_OK
+    assert status == OK
     assert target == ("1.2.3.4", 80)
 
 
@@ -115,7 +115,7 @@ def test_parse_connect_domain():
     host = b"example.com"
     body = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + (443).to_bytes(2, "big")
     target, status = _parse_with(body)
-    assert status == SOCKS_OK
+    assert status == OK
     assert target == ("example.com", 443)
 
 
@@ -123,33 +123,33 @@ def test_parse_connect_ipv6():
     ipv6 = bytes(15) + b"\x01"  # ::1
     body = b"\x05\x01\x00\x04" + ipv6 + (80).to_bytes(2, "big")
     target, status = _parse_with(body)
-    assert status == SOCKS_OK
+    assert status == OK
     assert target == ("::1", 80)
 
 
 def test_parse_connect_rejects_unknown_atyp():
     target, status = _parse_with(b"\x05\x01\x00\x09")
     assert target is None
-    assert status == SOCKS_BAD_ATYP
+    assert status == BAD_ATYP
 
 
 def test_parse_connect_rejects_non_connect_command():
     """cmd=0x02 (BIND) is not supported; we only do CONNECT (0x01)."""
     target, status = _parse_with(b"\x05\x02\x00\x01" + bytes(4) + b"\x00\x00")
     assert target is None
-    assert status == SOCKS_NOT_SUPPORTED
+    assert status == NOT_SUPPORTED
 
 
 # ── socks_reply ────────────────────────────────────────────────────────────────
 
 
 def test_socks_reply_format():
-    r = socks_reply(SOCKS_OK)
+    r = socks_reply(OK)
     assert r == b"\x05\x00\x00\x01" + b"\x00" * 4 + b"\x00\x00"
     assert len(r) == 10
 
 
-@pytest.mark.parametrize("code", [SOCKS_OK, 0x01, 0x05, SOCKS_BAD_ATYP])
+@pytest.mark.parametrize("code", [OK, 0x01, 0x05, BAD_ATYP])
 def test_socks_reply_encodes_code(code: int):
     r = socks_reply(code)
     assert r[1] == code

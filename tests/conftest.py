@@ -137,11 +137,11 @@ def relay_agent(certs_dir):
     relay_port = _alloc_port()
 
     socks_srv = gevent.server.StreamServer(
-        ("127.0.0.1", socks_port), relay.make_socks_handler(reg)
+        ("127.0.0.1", socks_port), lambda s, a: relay.handle_socks(reg, s, a)
     )
     agent_srv = gevent.server.StreamServer(
         ("127.0.0.1", relay_port),
-        relay.make_agent_handler(reg),
+        lambda s, a: relay.handle_agent(reg, s, a),
         ssl_context=agent_ssl,
     )
     socks_srv.start()

@@ -5,6 +5,7 @@ otherwise ``socket`` here binds to the unpatched stdlib and blocks the hub.
 """
 
 import contextlib
+import hashlib
 import logging
 import socket
 import ssl
@@ -17,6 +18,7 @@ import gevent.event
 import gevent.lock
 from h2.connection import H2Connection
 from h2.exceptions import H2Error
+from h2.settings import SettingCodes
 
 LOG = logging.getLogger("h2io")
 
@@ -33,6 +35,18 @@ CONN_WINDOW_BUMP = 16 << 20
 # Idle keepalive: send PING every PING_INTERVAL; declare conn dead if the ACK
 # hasn't arrived after another PING_INTERVAL has elapsed.
 PING_INTERVAL = 30.0
+
+
+# ── log helpers ────────────────────────────────────────────────────────────────
+
+
+def tenant_label(tenant: str) -> str:
+    """Stable, non-reversible label for a tenant id (which doubles as the SOCKS5 password).
+
+    Returns ``t:<8 hex chars>`` derived from sha256. Same tenant → same label
+    across the run, so log correlation still works without leaking the secret.
+    """
+    return "t:" + hashlib.sha256(tenant.encode("utf-8")).hexdigest()[:8]
 
 
 # ── socket helpers ─────────────────────────────────────────────────────────────
@@ -117,6 +131,15 @@ def h2_flush(conn: H2Conn) -> None:
         conn.sock.sendall(out)
 
 
+def h2_init(conn: H2Conn, settings: dict[int, int]) -> None:
+    """Initiate H2 connection: send preface + SETTINGS, bump conn-level recv window."""
+    with conn.write_lock:
+        conn.h2.initiate_connection()
+        conn.h2.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: INITIAL_WINDOW, **settings})
+        conn.h2.increment_flow_control_window(CONN_WINDOW_BUMP)
+        h2_flush(conn)
+
+
 def h2_send_data(conn: H2Conn, sid: int, data: bytes, end_stream: bool = False) -> bool:
     """Push bytes to a stream, blocking on flow control. Returns False if stream is gone."""
     pos = 0
@@ -196,7 +219,7 @@ def pinger_loop(conn: H2Conn, label: str = "") -> None:
         if not conn.alive:
             return
         if conn.pending_ping == now:
-            LOG.info("ping timeout %s; closing connection", label)
+            LOG.info("event=ping_timeout %s", label)
             conn.alive = False
             with contextlib.suppress(OSError):
                 conn.sock.shutdown(socket.SHUT_RDWR)

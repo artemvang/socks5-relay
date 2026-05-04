@@ -31,7 +31,6 @@ from h2.settings import SettingCodes
 
 import protocol
 
-
 RELAY_HOST: str = "localhost"
 RELAY_PORT: int = 5556
 CONNECT_TIMEOUT: float = 30.0
@@ -114,11 +113,17 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
         send_status(conn, st.sid, "400")
         return
 
-    LOG.info("sid=%d CONNECT %s:%d", st.sid, host, port)
+    LOG.info(
+        "event=connect sid=%d slot=%d target=%s:%d",
+        st.sid, conn.slot_id, host, port,
+    )
     try:
         remote = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
     except OSError as e:
-        LOG.info("sid=%d connect failed: %s", st.sid, e)
+        LOG.info(
+            "event=connect_failed sid=%d slot=%d err=%r",
+            st.sid, conn.slot_id, e,
+        )
         send_status(conn, st.sid, "502")
         return
 
@@ -132,46 +137,51 @@ def stream_handler(conn: Conn, st: Stream, method: str, authority: str) -> None:
                 return
             conn.h2.send_headers(st.sid, [(":status", "200")])
             protocol.h2_flush(conn)
-
-        def stream_to_remote() -> None:
-            try:
-                while conn.alive:
-                    item = st.inbox.get()
-                    if item is None:
-                        with contextlib.suppress(OSError):
-                            remote.shutdown(socket.SHUT_WR)
-                        return
-                    data, flow_len = item
-                    remote.sendall(data)
-                    protocol.h2_ack(conn, st.sid, flow_len)
-            except OSError:
-                return
-
-        def remote_to_stream() -> None:
-            try:
-                while conn.alive:
-                    data = remote.recv(protocol.CHUNK)
-                    if not data:
-                        protocol.h2_send_data(conn, st.sid, b"", end_stream=True)
-                        return
-                    if not protocol.h2_send_data(conn, st.sid, data):
-                        return
-            except OSError:
-                return
-
-        g1 = gevent.spawn(stream_to_remote)
-        g2 = gevent.spawn(remote_to_stream)
-        try:
-            gevent.wait([g1, g2], count=1)
-        finally:
-            gevent.killall([g1, g2], block=True)
-            with conn.write_lock:
-                if conn.alive and st.sid in conn.streams:
-                    with contextlib.suppress(H2Error):
-                        conn.h2.reset_stream(st.sid)
-                        protocol.h2_flush(conn)
+        _pump_pair(conn, st, remote)
     finally:
         remote.close()
+
+
+def _pump_pair(conn: Conn, st: Stream, remote: socket.socket) -> None:
+    """Bidirectional pump between an h2 stream and a remote target socket."""
+
+    def stream_to_remote() -> None:
+        try:
+            while conn.alive:
+                item = st.inbox.get()
+                if item is None:
+                    with contextlib.suppress(OSError):
+                        remote.shutdown(socket.SHUT_WR)
+                    return
+                data, flow_len = item
+                remote.sendall(data)
+                protocol.h2_ack(conn, st.sid, flow_len)
+        except OSError:
+            return
+
+    def remote_to_stream() -> None:
+        try:
+            while conn.alive:
+                data = remote.recv(protocol.CHUNK)
+                if not data:
+                    protocol.h2_send_data(conn, st.sid, b"", end_stream=True)
+                    return
+                if not protocol.h2_send_data(conn, st.sid, data):
+                    return
+        except OSError:
+            return
+
+    g1 = gevent.spawn(stream_to_remote)
+    g2 = gevent.spawn(remote_to_stream)
+    try:
+        gevent.wait([g1, g2], count=1)
+    finally:
+        gevent.killall([g1, g2], block=True)
+        with conn.write_lock:
+            if conn.alive and st.sid in conn.streams:
+                with contextlib.suppress(H2Error):
+                    conn.h2.reset_stream(st.sid)
+                    protocol.h2_flush(conn)
 
 
 # ── reader loop ────────────────────────────────────────────────────────────────
@@ -233,10 +243,10 @@ def reader_loop(conn: Conn) -> None:
             for ev in events:
                 _dispatch(conn, ev)
     except ProtocolError as e:
-        LOG.info("slot=%d reader protocol error: %s", conn.slot_id, e)
+        LOG.info("event=reader_proto_error slot=%d err=%r", conn.slot_id, e)
         protocol.h2_goaway(conn, ErrorCodes.PROTOCOL_ERROR)
     except (OSError, H2Error) as e:
-        LOG.info("slot=%d reader exit: %s", conn.slot_id, e)
+        LOG.info("event=reader_exit slot=%d err=%r", conn.slot_id, e)
 
 
 # ── connection lifecycle ───────────────────────────────────────────────────────
@@ -268,20 +278,10 @@ def run_one_connection(slot_id: int, ctx: ssl.SSLContext) -> None:
         flow_event=flow_event,
     )
 
-    with conn.write_lock:
-        conn.h2.initiate_connection()
-        # ENABLE_CONNECT_PROTOCOL=1 lets the relay use extended CONNECT
-        # (RFC 8441); INITIAL_WINDOW_SIZE bumps per-stream recv window.
-        conn.h2.update_settings(
-            {
-                SettingCodes.INITIAL_WINDOW_SIZE: protocol.INITIAL_WINDOW,
-                SettingCodes.ENABLE_CONNECT_PROTOCOL: 1,
-            }
-        )
-        conn.h2.increment_flow_control_window(protocol.CONN_WINDOW_BUMP)
-        protocol.h2_flush(conn)
+    # ENABLE_CONNECT_PROTOCOL=1 lets the relay send extended CONNECT (RFC 8441).
+    protocol.h2_init(conn, {SettingCodes.ENABLE_CONNECT_PROTOCOL: 1})
 
-    LOG.info("slot=%d connected (TLS %s)", slot_id, sock.version())
+    LOG.info("event=slot_connected slot=%d tls=%s", slot_id, sock.version())
 
     LIVE_CONNS[slot_id] = conn
     pinger = gevent.spawn(protocol.pinger_loop, conn, f"slot={slot_id}")
@@ -316,12 +316,15 @@ def slot_supervisor(
             backoff = 1.0
         except (OSError, RuntimeError, H2Error) as e:
             sleep_s = backoff * random.uniform(0.5, 1.5)
-            LOG.info("slot=%d %s; reconnecting in %.1fs", slot_id, e, sleep_s)
+            LOG.info(
+                "event=slot_retry slot=%d backoff_s=%.1f err=%r",
+                slot_id, sleep_s, e,
+            )
             if stop.wait(timeout=sleep_s):
                 return
             backoff = min(backoff * 2, MAX_BACKOFF)
         except Exception:
-            LOG.exception("slot=%d unexpected error", slot_id)
+            LOG.exception("event=slot_error slot=%d", slot_id)
             if stop.wait(timeout=5.0):
                 return
 
@@ -331,19 +334,22 @@ def slot_supervisor(
 
 def main() -> None:
     """Spawn ``POOL_SIZE`` slot supervisors and wait for them (Ctrl-C to stop)."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
 
     ctx = make_client_ssl_context()
     stop = gevent.event.Event()
     supervisors = [
         gevent.spawn(slot_supervisor, i, ctx, stop) for i in range(POOL_SIZE)
     ]
-    LOG.info("pool size=%d cert=%s", POOL_SIZE, AGENT_CERT)
+    LOG.info("event=pool_init size=%d cert=%s", POOL_SIZE, AGENT_CERT)
 
     try:
         gevent.joinall(supervisors)
     except KeyboardInterrupt:
-        LOG.info("graceful shutdown: GOAWAY all slots, drain, exit")
+        LOG.info("event=shutdown reason=sigint")
         stop.set()
         for conn in list(LIVE_CONNS.values()):
             protocol.h2_goaway(conn)

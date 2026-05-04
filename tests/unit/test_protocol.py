@@ -10,6 +10,7 @@ from protocol import (
     recv_exact,
     set_keepalive,
     set_nodelay,
+    tenant_label,
 )
 
 
@@ -105,3 +106,27 @@ def test_set_nodelay_enables_tcp_nodelay():
         assert s.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
     finally:
         s.close()
+
+
+# ── tenant_label ───────────────────────────────────────────────────────────────
+
+
+def test_tenant_label_format():
+    """Returns ``t:<8 hex chars>``."""
+    label = tenant_label("hunter2")
+    assert label.startswith("t:")
+    assert len(label) == 10
+    assert all(c in "0123456789abcdef" for c in label[2:])
+
+
+def test_tenant_label_stable_across_calls():
+    """Same input → same label, every time."""
+    assert tenant_label("acme") == tenant_label("acme")
+
+
+def test_tenant_label_does_not_leak_input():
+    """Label must not contain the raw tenant id (it's the SOCKS5 password)."""
+    secret = "super-secret-tenant-id"
+    label = tenant_label(secret)
+    assert secret not in label
+    assert tenant_label("alice") != tenant_label("bob")

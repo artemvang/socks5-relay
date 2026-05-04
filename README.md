@@ -84,7 +84,7 @@ sequenceDiagram
     participant A as Agent
     participant T as Target server
 
-    Note over A,R: Agent dialed earlier; 8 TLS+H2 conns are already idle
+    Note over A,R: Agent dialed earlier, 8 TLS+H2 conns already idle
     C->>R: TCP connect 5555
     C->>R: SOCKS5 greeting + user/pass auth (pwd = tenant id)
     R-->>C: auth OK
